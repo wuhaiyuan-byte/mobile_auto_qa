@@ -1,8 +1,59 @@
 const { spawn } = require('child_process');
+const http = require('http');
+const https = require('https');
 const adb = require('./adb');
+
+function postJsonIpv4(urlStr, headers, bodyObj, timeoutMs = 45000) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const lib = u.protocol === 'http:' ? http : https;
+    const payload = JSON.stringify(bodyObj);
+    const req = lib.request(
+      {
+        hostname: u.hostname,
+        port: u.port || (u.protocol === 'http:' ? 80 : 443),
+        path: `${u.pathname}${u.search}`,
+        method: 'POST',
+        family: 4,
+        timeout: timeoutMs,
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+          ...headers,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode || 0,
+            ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300,
+            text: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error(`请求超时 (${Math.round(timeoutMs / 1000)}s)`));
+    });
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+}
 
 function nowTime() {
   return new Date().toTimeString().slice(0, 8);
+}
+
+function normalizeChatEndpoint(baseUrl) {
+  const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (/\/chat\/completions$/i.test(clean)) return clean;
+  if (/\/(v1|v1beta\/openai|compatible-mode\/v1)$/i.test(clean)) {
+    return `${clean}/chat/completions`;
+  }
+  return `${clean}/v1/chat/completions`;
 }
 
 function pngToJpegBase64(pngBuffer, maxWidth = 720) {
@@ -43,7 +94,7 @@ function extractJsonObject(text) {
   const start = candidate.indexOf('{');
   const end = candidate.lastIndexOf('}');
   if (start === -1 || end === -1 || end <= start) {
-    throw new Error(`模型未返回有效 JSON: ${raw.slice(0, 180)}`);
+    throw new Error(`模型未返回有效 JSON: ${raw.slice(0, 200)}`);
   }
   return JSON.parse(candidate.slice(start, end + 1));
 }
@@ -52,54 +103,51 @@ async function callVisionModel({ baseUrl, apiKey, modelName, systemPrompt, userP
   if (!baseUrl) throw new Error('模型 Base URL 未配置，请前往「双模型路由配置」填写');
   if (!apiKey) throw new Error(`模型 ${modelName || ''} 的 API Key 为空，请前往「双模型路由配置」填写`);
 
-  const endpoint = `${String(baseUrl).replace(/\/+$/, '')}/chat/completions`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 45000);
+  const endpoint = normalizeChatEndpoint(baseUrl);
+  const resp = await postJsonIpv4(
+    endpoint,
+    { Authorization: `Bearer ${apiKey}` },
+    {
+      model: modelName,
+      enable_thinking: false,
+      temperature: 0.1,
+      max_tokens: 1024,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: userPrompt },
+            {
+              type: 'image_url',
+              image_url: { url: `data:image/jpeg;base64,${imageBase64}` },
+            },
+          ],
+        },
+      ],
+    },
+    45000
+  );
 
+  const rawText = resp.text;
+  let data = null;
   try {
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: modelName,
-        temperature: 0.1,
-        max_tokens: 600,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          {
-            role: 'user',
-            content: [
-              { type: 'text', text: userPrompt },
-              {
-                type: 'image_url',
-                image_url: { url: `data:image/jpeg;base64,${imageBase64}` },
-              },
-            ],
-          },
-        ],
-      }),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      const errMsg = data?.error?.message || data?.message || JSON.stringify(data).slice(0, 200);
-      throw new Error(`模型接口报错 HTTP ${resp.status}: ${errMsg}`);
-    }
-    const content = data?.choices?.[0]?.message?.content || '';
-    const tokens = Number(data?.usage?.total_tokens) || 1500;
-    return { content, tokens };
-  } catch (err) {
-    clearTimeout(timer);
-    if (err.name === 'AbortError') {
-      throw new Error(`模型接口请求超时 (45s): ${modelName}`);
-    }
-    throw err;
+    data = JSON.parse(rawText);
+  } catch {
+    throw new Error(
+      `接口 ${endpoint} 返回了非 JSON 内容 (HTTP ${resp.status}): ${rawText.slice(0, 140)}`
+    );
   }
+
+  if (!resp.ok) {
+    const errMsg = data?.error?.message || data?.message || rawText.slice(0, 200);
+    throw new Error(`模型接口报错 HTTP ${resp.status}: ${errMsg}`);
+  }
+
+  const msg = data?.choices?.[0]?.message;
+  const content = msg?.content || msg?.reasoning_content || '';
+  const tokens = Number(data?.usage?.total_tokens) || 0;
+  return { content, tokens, endpoint };
 }
 
 function getSlotConfig(modelConfig, role) {
@@ -140,7 +188,7 @@ async function runNativeLiveTest(run, suite, modelConfig, deviceSettings, onSave
   const screenH = deviceSettings?.screenHeight || 2400;
   const stepDelayMs = Number(modelConfig?.options?.stepDelayMs) || 800;
 
-  run.logs.push(`[${nowTime()}] 启动内置原生双模型视觉执行引擎（Node ${process.version}，无需 npx 下载）`);
+  run.logs.push(`[${nowTime()}] 启动内置原生双模型视觉执行引擎（Node ${process.version}）`);
   run.logs.push(`[${nowTime()}] 目标真机: ${serial} (${screenW}×${screenH})`);
   run.logs.push(
     `[${nowTime()}] 路由 -> INSIGHT(读图): ${run.modelSnapshot.insight} | LOCATE(点击): ${run.modelSnapshot.locate}`
@@ -164,16 +212,15 @@ async function runNativeLiveTest(run, suite, modelConfig, deviceSettings, onSave
         st.tokens = 0;
         st.message = (res.stdout || 'ADB shell 执行成功').trim().slice(0, 160);
         passed++;
-      } else {
-        // Capture current real phone screenshot
+      } else if (st.type === 'aiAssert' || st.type === 'aiQuery') {
         const snap = await adb.captureScreenshot(serial);
         if (!snap.ok || !snap.buffer) {
           throw new Error(`真机截屏失败: ${snap.error || '请检查设备是否在线'}`);
         }
         const imageBase64 = await pngToJpegBase64(snap.buffer, 720);
+        const slot = getSlotConfig(modelConfig, 'INSIGHT');
 
         if (st.type === 'aiAssert') {
-          const slot = getSlotConfig(modelConfig, 'INSIGHT');
           const { content, tokens } = await callVisionModel({
             ...slot,
             systemPrompt:
@@ -191,8 +238,7 @@ async function runNativeLiveTest(run, suite, modelConfig, deviceSettings, onSave
           } else {
             throw new Error(`断言失败：${parsed.reason || '与预期不符'}`);
           }
-        } else if (st.type === 'aiQuery') {
-          const slot = getSlotConfig(modelConfig, 'INSIGHT');
+        } else {
           const { content, tokens } = await callVisionModel({
             ...slot,
             systemPrompt:
@@ -206,31 +252,58 @@ async function runNativeLiveTest(run, suite, modelConfig, deviceSettings, onSave
           st.status = 'passed';
           st.message = `提取成功：${parsed.summary || JSON.stringify(parsed.data).slice(0, 140)}`;
           passed++;
-        } else {
-          // ai (LOCATE + execute action)
-          const slot = getSlotConfig(modelConfig, 'LOCATE');
+        }
+      } else {
+        // Multi-turn Agentic Loop for `ai` steps (handles both single click and complex multi-step goals!)
+        const slot = getSlotConfig(modelConfig, 'LOCATE');
+        const history = [];
+        const maxSubSteps = 10;
+        let stepTokens = 0;
+        let doneReason = '';
+
+        for (let turn = 1; turn <= maxSubSteps; turn++) {
+          const snap = await adb.captureScreenshot(serial);
+          if (!snap.ok || !snap.buffer) {
+            throw new Error(`真机截屏失败: ${snap.error || '请检查设备是否在线'}`);
+          }
+          const imageBase64 = await pngToJpegBase64(snap.buffer, 720);
+
           const { content, tokens } = await callVisionModel({
             ...slot,
             systemPrompt:
-              '你是 Android 手机视觉 GUI 定位与操作专家。坐标系采用 0~1000 归一化坐标（左上角 0,0，右下角 1000,1000）。请根据当前截图和指令，仅输出一个合法 JSON，不要输出任何额外文字：\n' +
-              '支持动作类型：\n' +
+              '你是 Android 手机视觉 GUI 自动化测试 Agent。坐标系采用 0~1000 归一化坐标（左上角 0,0，右下角 1000,1000）。\n' +
+              '请观察当前截图和已执行历史，决定下一步单一原子操作，仅输出一个合法 JSON，不要输出任何额外文字：\n' +
               '1) 点击：{"action":"tap","x":500,"y":500,"thought":"点击某某按钮"}\n' +
-              '2) 滑动：{"action":"swipe","x1":500,"y1":300,"x2":500,"y2":800,"thought":"向下滑动"}\n' +
-              '3) 点击并输入文本：{"action":"input","x":500,"y":200,"text":"要输入的内容","thought":"点击输入框并输入"}\n' +
-              '4) 返回/桌面/等待：{"action":"back"|"home"|"wait","thought":"原因"}',
-            userPrompt: `当前手机物理分辨率 ${screenW}×${screenH}。请根据截图执行以下操作：\n${st.content}`,
+              '2) 滑动：{"action":"swipe","x1":500,"y1":700,"x2":500,"y2":250,"thought":"向上滚动页面"}\n' +
+              '3) 点击并输入：{"action":"input","x":500,"y":200,"text":"内容","thought":"输入文本"}\n' +
+              '4) 打开微信：{"action":"launch_wechat","thought":"直接拉起微信"}\n' +
+              '5) 返回/桌面/等待：{"action":"back"|"home"|"wait","thought":"原因"}\n' +
+              '6) 任务已全部完成：{"action":"done","thought":"已完成目标说明"}',
+            userPrompt:
+              `目标任务：${st.content}\n` +
+              `物理分辨率：${screenW}×${screenH}\n` +
+              `当前第 ${turn}/${maxSubSteps} 步。已执行历史：\n` +
+              (history.length ? history.join('\n') : '（尚未执行任何动作）'),
             imageBase64,
           });
+
+          stepTokens += tokens;
           totalTokens += tokens;
-          st.tokens = tokens;
           const act = extractJsonObject(content);
 
+          if (act.action === 'done') {
+            doneReason = act.thought || '目标已完成';
+            run.logs.push(`[${nowTime()}]   ↳ [子步 ${turn}] DONE: ${doneReason}`);
+            break;
+          }
+
+          let actionDesc = '';
           if (act.action === 'tap') {
             const px = mapNormToPixel(act.x, screenW);
             const py = mapNormToPixel(act.y, screenH);
             const r = await adb.performDeviceAction(serial, { type: 'tap', x: px, y: py });
             if (!r.ok) throw new Error(r.message);
-            st.message = `定位点击 (${px}, ${py}) · ${act.thought || ''}`;
+            actionDesc = `tap(${px},${py}) · ${act.thought || ''}`;
           } else if (act.action === 'swipe') {
             const x1 = mapNormToPixel(act.x1, screenW);
             const y1 = mapNormToPixel(act.y1, screenH);
@@ -245,7 +318,7 @@ async function runNativeLiveTest(run, suite, modelConfig, deviceSettings, onSave
               duration: 320,
             });
             if (!r.ok) throw new Error(r.message);
-            st.message = `滑动 (${x1},${y1})→(${x2},${y2}) · ${act.thought || ''}`;
+            actionDesc = `swipe(${x1},${y1}→${x2},${y2}) · ${act.thought || ''}`;
           } else if (act.action === 'input') {
             const px = mapNormToPixel(act.x, screenW);
             const py = mapNormToPixel(act.y, screenH);
@@ -255,18 +328,24 @@ async function runNativeLiveTest(run, suite, modelConfig, deviceSettings, onSave
             if (safeText) {
               await adb.runShellCommand(serial, `input text "${safeText.replace(/"/g, '')}"`);
             }
-            st.message = `点击 (${px},${py}) 并输入「${act.text || ''}」`;
-          } else if (act.action === 'back' || act.action === 'home') {
+            actionDesc = `input(${px},${py}, "${act.text || ''}")`;
+          } else if (act.action === 'launch_wechat' || act.action === 'back' || act.action === 'home') {
             await adb.performDeviceAction(serial, { type: act.action });
-            st.message = `执行系统键 ${act.action} · ${act.thought || ''}`;
+            actionDesc = `${act.action} · ${act.thought || ''}`;
           } else {
             await new Promise((r) => setTimeout(r, 1000));
-            st.message = `等待页面稳定 · ${act.thought || ''}`;
+            actionDesc = `wait · ${act.thought || ''}`;
           }
 
-          st.status = 'passed';
-          passed++;
+          history.push(`${turn}. ${actionDesc}`);
+          run.logs.push(`[${nowTime()}]   ↳ [子步 ${turn}] ${actionDesc} (${tokens} tok)`);
+          await new Promise((r) => setTimeout(r, stepDelayMs));
         }
+
+        st.tokens = stepTokens;
+        st.status = 'passed';
+        st.message = doneReason || history[history.length - 1] || '视觉操作已执行';
+        passed++;
       }
 
       st.durationMs = Date.now() - stepStart;
@@ -302,4 +381,4 @@ async function runNativeLiveTest(run, suite, modelConfig, deviceSettings, onSave
   onSaveReport(run);
 }
 
-module.exports = { runNativeLiveTest };
+module.exports = { runNativeLiveTest, normalizeChatEndpoint, postJsonIpv4 };

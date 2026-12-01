@@ -1,3 +1,7 @@
+const dns = require('dns');
+if (typeof dns.setDefaultResultOrder === 'function') {
+  dns.setDefaultResultOrder('ipv4first');
+}
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -8,7 +12,7 @@ const { spawn } = require('child_process');
 const { readStore, writeStore } = require('./store');
 const adb = require('./adb');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
-const { runNativeLiveTest } = require('./visionRunner');
+const { runNativeLiveTest, normalizeChatEndpoint, postJsonIpv4 } = require('./visionRunner');
 
 // Global stability guards: never let EPIPE or unexpected async rejections crash the server
 process.on('uncaughtException', (err) => {
@@ -745,40 +749,36 @@ app.post('/api/config/models/test', async (req, res) => {
     return res.json({ ok: false, message: '请先填写 API Key（离线演示模式可留空）' });
   }
 
-  const endpoint = `${String(baseUrl).replace(/\/+$/, '')}/chat/completions`;
+  const endpoint = normalizeChatEndpoint(baseUrl);
   const started = Date.now();
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10000);
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
+    const resp = await postJsonIpv4(
+      endpoint,
+      { Authorization: `Bearer ${apiKey}` },
+      {
         model: modelName,
+        enable_thinking: false,
         messages: [{ role: 'user', content: 'ping' }],
-        max_tokens: 5,
-      }),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
+        max_tokens: 16,
+      },
+      12000
+    );
     const latencyMs = Date.now() - started;
-    if (resp.ok) {
-      return res.json({ ok: true, latencyMs, message: `连通成功 (${latencyMs}ms)` });
+    let data = null;
+    try { data = JSON.parse(resp.text); } catch {}
+    if (resp.ok && data && Array.isArray(data.choices)) {
+      return res.json({ ok: true, latencyMs, message: `连通成功 (${latencyMs}ms · ${endpoint})` });
     }
-    const text = await resp.text();
     return res.json({
       ok: false,
       latencyMs,
-      message: `HTTP ${resp.status}: ${text.slice(0, 160)}`,
+      message: `接口异常 HTTP ${resp.status} (${endpoint}): ${resp.text.slice(0, 140)}`,
     });
   } catch (err) {
     return res.json({
       ok: false,
       latencyMs: Date.now() - started,
-      message: `连接失败: ${err.message}`,
+      message: `连接失败 (${endpoint}): ${err.message}`,
     });
   }
 });
