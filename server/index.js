@@ -8,6 +8,7 @@ const { spawn } = require('child_process');
 const { readStore, writeStore } = require('./store');
 const adb = require('./adb');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
+const { runNativeLiveTest } = require('./visionRunner');
 
 // Global stability guards: never let EPIPE or unexpected async rejections crash the server
 process.on('uncaughtException', (err) => {
@@ -523,8 +524,12 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
   }
   if (closed) return;
 
-  const streamWidth = Math.max(240, Math.min(1440, Number(req.query.w) || settings.streamWidth || 480));
-  const bitrate = Math.max(500000, Math.min(12000000, Number(req.query.bitrate) || settings.streamBitrate || 3000000));
+  const streamWidth = Math.max(240, Math.min(1080, Number(req.query.w) || settings.streamWidth || 480));
+  const bitrate = Math.max(500000, Math.min(8000000, Number(req.query.bitrate) || settings.streamBitrate || 1500000));
+  // Round to multiple of 16 so Android hardware MediaCodec accepts --size directly (7x fewer pixels to encode & transfer!)
+  const encW = Math.max(240, Math.round(streamWidth / 16) * 16);
+  const rawH = Math.round((encW * (settings.screenHeight || 2400)) / Math.max(1, settings.screenWidth || 1080));
+  const encH = Math.max(320, Math.round(rawH / 16) * 16);
 
   res.writeHead(200, {
     'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
@@ -537,7 +542,7 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
   try {
     const snap = await adb.captureScreenshot(serial);
     if (!closed && snap.ok && snap.buffer) {
-      const jpeg = await pngBufferToJpeg(snap.buffer, streamWidth);
+      const jpeg = await pngBufferToJpeg(snap.buffer, encW);
       if (!closed && jpeg.length > 0) {
         res.write(
           `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.length}\r\n\r\n`
@@ -550,7 +555,7 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
 
   if (closed) return;
 
-  // Step 2: Continuous H.264 -> FFmpeg -> MJPEG live stream (strictly 1 pipeline per device)
+  // Step 2: Continuous hardware-scaled H.264 -> FFmpeg -> MJPEG with backpressure frame dropping
   const startPipeline = () => {
     if (closed) return;
     try {
@@ -558,7 +563,7 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
         '-s',
         serial,
         'exec-out',
-        `screenrecord --output-format=h264 --bit-rate ${bitrate} --time-limit 180 -`,
+        `screenrecord --output-format=h264 --size ${encW}x${encH} --bit-rate ${bitrate} --time-limit 180 -`,
       ]);
 
       ffProc = spawn('ffmpeg', [
@@ -569,35 +574,57 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
         'h264',
         '-i',
         'pipe:0',
-        '-vf',
-        `scale=${streamWidth}:-2`,
         '-fps_mode',
         'passthrough',
         '-f',
-        'mpjpeg',
+        'image2pipe',
+        '-vcodec',
+        'mjpeg',
         '-q:v',
-        '5',
+        '6',
         '-flush_packets',
         '1',
-        '-boundary_tag',
-        'frame',
         'pipe:1',
       ]);
 
-      // Swallow EPIPE on stream teardown so it can NEVER throw uncaughtException
       adbProc.stdout.on('error', () => {});
       ffProc.stdin.on('error', () => {});
       ffProc.stdout.on('error', () => {});
 
       adbProc.stdout.pipe(ffProc.stdin);
 
+      // Parse complete JPEG frames (FFD8 ... FFD9) and drop stale frames if client socket is busy
+      let buf = Buffer.alloc(0);
+      const SOI = Buffer.from([0xff, 0xd8]);
+      const EOI = Buffer.from([0xff, 0xd9]);
+
       ffProc.stdout.on('data', (chunk) => {
-        if (!closed && !res.writableEnded) {
-          try {
-            res.write(chunk);
-          } catch {
-            cleanup();
+        if (closed || res.writableEnded) return;
+        buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+        if (buf.length > 2 * 1024 * 1024) {
+          buf = Buffer.alloc(0);
+          return;
+        }
+        let start = buf.indexOf(SOI);
+        while (start !== -1) {
+          const end = buf.indexOf(EOI, start + 2);
+          if (end === -1) break;
+          const frame = buf.subarray(start, end + 2);
+          buf = buf.subarray(end + 2);
+          // Only write if socket isn't backed up; otherwise drop stale frame to keep latency near zero
+          if (!closed && !res.writableEnded && !res.writableNeedDrain) {
+            try {
+              res.write(
+                `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`
+              );
+              res.write(frame);
+              res.write('\r\n');
+            } catch {
+              cleanup();
+              return;
+            }
           }
+          start = buf.indexOf(SOI);
         }
       });
 
@@ -975,7 +1002,19 @@ app.post('/api/runs/start', (req, res) => {
 
   activeRuns.set(runId, run);
   if (mode === 'live') {
-    executeLiveMidsceneRun(run, suite, modelConfig);
+    getOrInitDeviceSettings(serial)
+      .then((devSettings) =>
+        runNativeLiveTest(run, suite, modelConfig, devSettings, (completedRun) => {
+          const s = readStore();
+          s.reports.unshift(JSON.parse(JSON.stringify(completedRun)));
+          s.reports = s.reports.slice(0, 50);
+          writeStore(s);
+        })
+      )
+      .catch((err) => {
+        run.status = 'failed';
+        run.logs.push(`[${nowTime()}] 执行异常: ${err.message}`);
+      });
   } else {
     executeDemoRun(run, suite, modelConfig);
   }

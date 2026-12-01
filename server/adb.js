@@ -367,6 +367,10 @@ async function getScreenSize(serial) {
   return { ok, width, height, density };
 }
 
+async function runShellCommand(serial, shellCmd) {
+  return runAdb(['-s', String(serial), 'shell', String(shellCmd || '')], { timeout: 12000 });
+}
+
 module.exports = {
   ADB_BIN,
   checkAdbInstalled,
@@ -378,6 +382,7 @@ module.exports = {
   enableTcpip,
   captureScreenshot,
   performDeviceAction,
+  runShellCommand,
   getScreenSize,
   generateDemoScreenSvg,
 };
