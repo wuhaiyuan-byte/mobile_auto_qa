@@ -17,9 +17,13 @@ import {
   CheckCircle2,
   XCircle,
   ExternalLink,
+  Smartphone,
+  Terminal,
+  Radio,
 } from 'lucide-react';
 import { api } from '../api';
-import type { DeviceItem, StepType, TestReport, TestStep, TestSuite } from '../types';
+import type { DeviceDisplaySettings, DeviceItem, StepType, TestReport, TestStep, TestSuite } from '../types';
+import { ScrcpyPlayer } from './ScrcpyPlayer';
 
 interface TestStudioPageProps {
   suites: TestSuite[];
@@ -70,10 +74,39 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
   const [execMode, setExecMode] = useState<'demo' | 'live'>(
     activeDevice?.mode === 'demo' ? 'demo' : 'live'
   );
+  const [showLiveScreen, setShowLiveScreen] = useState(true);
+  const [monitorTab, setMonitorTab] = useState<'screen' | 'logs'>('screen');
+  const [deviceSettings, setDeviceSettings] = useState<DeviceDisplaySettings>({
+    screenWidth: 1260,
+    screenHeight: 2800,
+    density: 560,
+    streamWidth: 480,
+    streamFps: 30,
+    streamBitrate: 2000000,
+    streamMode: 'scrcpy',
+  });
+  const [screenNonce, setScreenNonce] = useState(Date.now());
 
   const isRunning = currentRun?.status === 'running';
   const isPaused = currentRun?.status === 'paused';
   const isActive = isRunning || isPaused;
+
+  useEffect(() => {
+    if (!activeDevice) return;
+    let cancelled = false;
+    api
+      .getDeviceSettings(activeDevice.serial)
+      .then((res) => {
+        if (!cancelled) {
+          setDeviceSettings(res);
+          setScreenNonce(Date.now());
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDevice?.serial]);
 
   useEffect(() => {
     if (!selectedSuiteId && suites.length > 0) {
@@ -494,15 +527,33 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
           )}
         </div>
 
-        {/* Right: Live Runner Console */}
+        {/* Right: Live Phone Screen + Runner Console */}
         <div className="lg:col-span-4 bg-white border border-zinc-200 rounded-lg p-4 flex flex-col">
-          <div className="flex items-center justify-between pb-3 border-b border-zinc-100">
-            <div>
-              <div className="text-xs font-semibold text-zinc-950">实时执行监视器</div>
-              <div className="text-[11px] font-mono text-zinc-400 mt-0.5">
-                MODE: {execMode === 'demo' ? 'DEMO SIMULATION' : 'LIVE MIDSCENE CLI'}
-              </div>
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-zinc-100">
+            <div className="inline-flex rounded-md border border-zinc-200 p-0.5 bg-zinc-50">
+              <button
+                onClick={() => {
+                  setMonitorTab('screen');
+                  setShowLiveScreen(true);
+                }}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium ${
+                  monitorTab === 'screen' ? 'bg-zinc-950 text-white' : 'text-zinc-500 hover:text-zinc-900'
+                }`}
+              >
+                <Smartphone className="w-3 h-3" />
+                实时画面
+              </button>
+              <button
+                onClick={() => setMonitorTab('logs')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium ${
+                  monitorTab === 'logs' ? 'bg-zinc-950 text-white' : 'text-zinc-500 hover:text-zinc-900'
+                }`}
+              >
+                <Terminal className="w-3 h-3" />
+                执行日志
+              </button>
             </div>
+
             {currentRun && !isActive && (
               <div className="flex items-center gap-1.5">
                 {currentRun.midsceneReportUrl && (
@@ -510,24 +561,115 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                     href={currentRun.midsceneReportUrl}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-zinc-950 text-zinc-950 text-[11px] font-medium hover:bg-zinc-950 hover:text-white transition-colors"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-zinc-950 text-zinc-950 text-[11px] font-medium hover:bg-zinc-950 hover:text-white transition-colors"
                   >
                     <ExternalLink className="w-3 h-3" />
-                    截图回放
+                    回放
                   </a>
                 )}
                 <button
                   onClick={() => onOpenReport(currentRun.id)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-zinc-950 text-white text-[11px] font-medium hover:bg-zinc-800"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-zinc-950 text-white text-[11px] font-medium hover:bg-zinc-800"
                 >
                   <FileBarChart2 className="w-3 h-3" />
-                  查看报告
+                  报告
                 </button>
               </div>
             )}
           </div>
 
-          {!currentRun ? (
+          {/* Live Phone Screen Preview right inside Test Studio */}
+          {monitorTab === 'screen' && (
+            <div className="mt-3 flex flex-col items-center space-y-3">
+              {activeDevice && activeDevice.online ? (
+                <>
+                  <div className="w-full flex items-center justify-between text-[11px] font-mono text-zinc-500">
+                    <span className="inline-flex items-center gap-1.5 truncate">
+                      <Radio className="w-3 h-3 text-zinc-900 animate-pulse shrink-0" />
+                      {activeDevice.name}
+                    </span>
+                    <button
+                      onClick={() => setShowLiveScreen((v) => !v)}
+                      className="text-[10px] underline text-zinc-600 hover:text-zinc-950 shrink-0"
+                    >
+                      {showLiveScreen ? '暂停预览' : '恢复预览'}
+                    </button>
+                  </div>
+
+                  {showLiveScreen ? (
+                    <div className="w-full flex justify-center bg-zinc-100 rounded-lg border border-zinc-200 p-3">
+                      <div
+                        style={{
+                          width: '250px',
+                          aspectRatio: `${deviceSettings.screenWidth} / ${deviceSettings.screenHeight}`,
+                        }}
+                        className="rounded-[22px] border-[5px] border-zinc-900 bg-zinc-950 overflow-hidden shadow-sm shrink-0 flex items-center justify-center"
+                      >
+                        {activeDevice.mode !== 'demo' && deviceSettings.streamMode === 'scrcpy' ? (
+                          <ScrcpyPlayer
+                            serial={activeDevice.serial}
+                            maxSize={Math.max(720, Math.round(deviceSettings.streamWidth * 2))}
+                            fps={deviceSettings.streamFps || 30}
+                            bitrate={deviceSettings.streamBitrate || 2000000}
+                            screenWidth={deviceSettings.screenWidth}
+                            screenHeight={deviceSettings.screenHeight}
+                            reconnectKey={screenNonce}
+                            onTap={(x, y) => {
+                              api.deviceAction(activeDevice.serial, { type: 'tap', x, y });
+                            }}
+                            onSwipe={(x1, y1, x2, y2) => {
+                              api.deviceAction(activeDevice.serial, {
+                                type: 'swipe',
+                                x1,
+                                y1,
+                                x2,
+                                y2,
+                                duration: 240,
+                              });
+                            }}
+                            onFallback={() => {
+                              setDeviceSettings((s) => ({ ...s, streamMode: 'mjpeg' }));
+                            }}
+                          />
+                        ) : (
+                          <img
+                            src={
+                              activeDevice.mode !== 'demo' && deviceSettings.streamMode === 'mjpeg'
+                                ? `/api/devices/${encodeURIComponent(activeDevice.serial)}/stream?w=${deviceSettings.streamWidth}&bitrate=${deviceSettings.streamBitrate}&t=${screenNonce}`
+                                : `/api/devices/${encodeURIComponent(activeDevice.serial)}/screenshot?t=${screenNonce}`
+                            }
+                            alt="Live test screen"
+                            className="w-full h-full object-contain block"
+                          />
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="w-full py-10 text-center text-xs text-zinc-400 bg-zinc-50 rounded-lg border border-zinc-200">
+                      画面预览已暂停，点击上方「恢复预览」重新连接
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="w-full py-12 text-center text-xs text-zinc-400 bg-zinc-50 rounded-lg border border-zinc-200">
+                  当前目标设备离线，请先在设备中心重连或选择在线设备
+                </div>
+              )}
+
+              {/* Compact live status bar under screen */}
+              {currentRun && (
+                <div className="w-full bg-zinc-950 text-zinc-200 rounded-md p-2.5 font-mono text-[10px] max-h-[140px] overflow-y-auto leading-relaxed">
+                  {currentRun.logs.slice(-8).map((line, i) => (
+                    <div key={i} className="break-all">
+                      {line}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {monitorTab === 'logs' && (!currentRun ? (
             <div className="flex-1 flex flex-col items-center justify-center text-center py-12 px-4">
               <div className="w-10 h-10 rounded-full border border-zinc-200 bg-zinc-50 flex items-center justify-center mb-3">
                 <Play className="w-4 h-4 text-zinc-500" />
@@ -571,7 +713,7 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
               </div>
 
               {/* Terminal Logs */}
-              <div className="flex-1 bg-zinc-950 text-zinc-200 rounded-md p-3 font-mono text-[11px] overflow-y-auto max-h-[260px] leading-relaxed">
+              <div className="flex-1 bg-zinc-950 text-zinc-200 rounded-md p-3 font-mono text-[11px] overflow-y-auto max-h-[300px] leading-relaxed">
                 {currentRun.logs.map((line, i) => (
                   <div key={i} className="break-all">
                     {line}
@@ -579,7 +721,7 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                 ))}
               </div>
             </div>
-          )}
+          ))}
         </div>
       </div>
     </div>

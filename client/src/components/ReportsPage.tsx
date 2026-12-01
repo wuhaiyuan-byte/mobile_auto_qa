@@ -11,6 +11,8 @@ import {
   ExternalLink,
   Images,
   List,
+  PanelLeftClose,
+  PanelLeftOpen,
 } from 'lucide-react';
 import { api } from '../api';
 import type { TestReport } from '../types';
@@ -30,6 +32,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
 }) => {
   const [query, setQuery] = useState('');
   const [reportTab, setReportTab] = useState<'replay' | 'detail'>('replay');
+  const [hideList, setHideList] = useState(false);
   const filtered = reports.filter(
     (r) =>
       r.suiteName.toLowerCase().includes(query.toLowerCase()) ||
@@ -121,8 +124,9 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Left List */}
-        <div className="lg:col-span-4 bg-white border border-zinc-200 rounded-lg p-4 space-y-3 no-print">
+        {/* Left List (collapsible for consistent full-width report viewing) */}
+        {!hideList && (
+          <div className="lg:col-span-3 bg-white border border-zinc-200 rounded-lg p-4 space-y-3 no-print">
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-2.5" />
             <input
@@ -186,9 +190,10 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
             )}
           </div>
         </div>
+        )}
 
-        {/* Right Detail */}
-        <div className="lg:col-span-8 bg-white border border-zinc-200 rounded-lg p-6">
+        {/* Right Detail (fixed consistent viewport height & full-width toggle) */}
+        <div className={`${hideList ? 'lg:col-span-12' : 'lg:col-span-9'} bg-white border border-zinc-200 rounded-lg p-6`}>
           {!active ? (
             <div className="text-xs text-zinc-400 text-center py-20">暂无可展示的报告</div>
           ) : (
@@ -203,6 +208,14 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => setHideList((v) => !v)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-zinc-300 bg-white text-xs text-zinc-700 hover:border-zinc-950 no-print"
+                    title="收起/展开左侧历史列表，固定大视野阅读报告"
+                  >
+                    {hideList ? <PanelLeftOpen className="w-3.5 h-3.5" /> : <PanelLeftClose className="w-3.5 h-3.5" />}
+                    {hideList ? '展开列表' : '宽屏固定视图'}
+                  </button>
                   {active.midsceneReportUrl && (
                     <div className="inline-flex rounded-md border border-zinc-300 p-0.5 bg-zinc-50 no-print">
                       <button
@@ -255,11 +268,12 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                       全屏打开 →
                     </a>
                   </div>
-                  <div className="border border-zinc-200 rounded-lg overflow-hidden bg-white">
+                  <div className="border border-zinc-200 rounded-lg overflow-auto bg-white">
                     <iframe
                       src={active.midsceneReportUrl}
                       title="Midscene Visual Replay Report"
-                      className="w-full h-[760px] border-0"
+                      style={{ minWidth: '1040px', height: '80vh' }}
+                      className="w-full border-0 block"
                     />
                   </div>
                 </div>
