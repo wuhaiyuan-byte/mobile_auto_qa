@@ -30,8 +30,9 @@ const PORT = Number(process.env.PORT) || 3080;
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 
-// In-memory state for active test runs, demo telemetry, and SINGLETON per-device streams
+// In-memory state for active test runs, process handles, demo telemetry, and SINGLETON per-device streams
 const activeRuns = new Map();
+const activeRunControls = new Map(); // runId -> { stop: () => void, pause: () => void, resume: () => void }
 const activeStreams = new Map(); // serial -> { cleanup: () => void }
 const demoState = { lastAction: '就绪 · 等待指令', lastX: null, lastY: null };
 
@@ -927,6 +928,26 @@ function resolveStepRole(step, modelConfig) {
 
 async function executeDemoRun(run, suite, modelConfig) {
   const startedMs = Date.now();
+  let stopped = false;
+  let paused = false;
+
+  activeRunControls.set(run.id, {
+    stop: () => {
+      stopped = true;
+      paused = false;
+    },
+    pause: () => {
+      paused = true;
+      run.status = 'paused';
+      run.logs.push(`[${nowTime()}] 任务已暂停`);
+    },
+    resume: () => {
+      paused = false;
+      run.status = 'running';
+      run.logs.push(`[${nowTime()}] 任务已恢复执行`);
+    },
+  });
+
   run.logs.push(`[${nowTime()}] 启动测试任务: ${suite.name}`);
   run.logs.push(`[${nowTime()}] 目标设备: ${run.deviceName} (${run.deviceSerial}) [演示回放模式]`);
   run.logs.push(
@@ -938,6 +959,11 @@ async function executeDemoRun(run, suite, modelConfig) {
   let failed = 0;
 
   for (let i = 0; i < run.steps.length; i++) {
+    while (paused && !stopped) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (stopped) break;
+
     const st = run.steps[i];
     st.status = 'running';
     const stepStart = Date.now();
@@ -945,6 +971,12 @@ async function executeDemoRun(run, suite, modelConfig) {
 
     const waitMs = st.type === 'runAdbShell' ? 450 : 900 + Math.floor(Math.random() * 550);
     await new Promise((r) => setTimeout(r, waitMs));
+    if (stopped) {
+      st.status = 'failed';
+      st.message = '已手动终止';
+      failed++;
+      break;
+    }
 
     const durationMs = Date.now() - stepStart;
     const tokens = st.type === 'runAdbShell' ? 0 : 1200 + Math.floor(Math.random() * 1100);
@@ -968,7 +1000,8 @@ async function executeDemoRun(run, suite, modelConfig) {
     run.logs.push(`[${nowTime()}] [Step ${i + 1}/${run.steps.length}] PASS (${durationMs}ms, ${tokens} tokens)`);
   }
 
-  run.status = failed === 0 ? 'passed' : 'failed';
+  activeRunControls.delete(run.id);
+  run.status = stopped ? 'stopped' : failed === 0 ? 'passed' : 'failed';
   run.finishedAt = new Date().toISOString();
   run.durationMs = Date.now() - startedMs;
   run.summary = {
@@ -979,13 +1012,39 @@ async function executeDemoRun(run, suite, modelConfig) {
     estimatedTokens: totalTokens,
   };
   run.logs.push(
-    `[${nowTime()}] 执行结束：${passed}/${run.steps.length} 通过，总耗时 ${(run.durationMs / 1000).toFixed(2)}s，估算消耗 ${totalTokens} tokens`
+    stopped
+      ? `[${nowTime()}] 任务已手动终止（已完成 ${passed}/${run.steps.length} 步）`
+      : `[${nowTime()}] 执行结束：${passed}/${run.steps.length} 通过，总耗时 ${(run.durationMs / 1000).toFixed(2)}s，估算消耗 ${totalTokens} tokens`
   );
 
   const store = readStore();
   store.reports.unshift(JSON.parse(JSON.stringify(run)));
   store.reports = store.reports.slice(0, 50);
   writeStore(store);
+}
+
+const MIDSCENE_REPORT_DIR = path.join(__dirname, '..', '.runtime', 'midscene', 'midscene_run', 'report');
+
+function findMidsceneReportFilename(logs, startedMs) {
+  for (let i = logs.length - 1; i >= 0; i--) {
+    const m = logs[i].match(/report:\s*([^\s]+\.html)/i);
+    if (m) return path.basename(m[1]);
+  }
+  try {
+    if (!fs.existsSync(MIDSCENE_REPORT_DIR)) return null;
+    const files = fs
+      .readdirSync(MIDSCENE_REPORT_DIR)
+      .filter((f) => f.endsWith('.html'))
+      .map((f) => ({
+        name: f,
+        mtime: fs.statSync(path.join(MIDSCENE_REPORT_DIR, f)).mtimeMs,
+      }))
+      .filter((f) => f.mtime >= startedMs - 3000)
+      .sort((a, b) => b.mtime - a.mtime);
+    return files[0]?.name || null;
+  } catch {
+    return null;
+  }
 }
 
 function executeLiveMidsceneRun(run, suite, modelConfig) {
@@ -1006,6 +1065,38 @@ function executeLiveMidsceneRun(run, suite, modelConfig) {
   const child = spawn(node22, [midsceneBin, tmpFile], {
     env,
     cwd: path.join(__dirname, '..', '.runtime', 'midscene'),
+    detached: true,
+  });
+
+  let manuallyStopped = false;
+
+  const signalGroup = (sig) => {
+    try {
+      process.kill(-child.pid, sig);
+    } catch {
+      try { child.kill(sig); } catch {}
+    }
+  };
+
+  activeRunControls.set(run.id, {
+    stop: () => {
+      manuallyStopped = true;
+      run.logs.push(`[${nowTime()}] 收到手动终止指令，正在停止 Midscene 进程...`);
+      signalGroup('SIGCONT');
+      signalGroup('SIGKILL');
+    },
+    pause: () => {
+      if (run.status !== 'running') return;
+      signalGroup('SIGSTOP');
+      run.status = 'paused';
+      run.logs.push(`[${nowTime()}] Midscene 进程已暂停 (SIGSTOP)`);
+    },
+    resume: () => {
+      if (run.status !== 'paused') return;
+      signalGroup('SIGCONT');
+      run.status = 'running';
+      run.logs.push(`[${nowTime()}] Midscene 进程已恢复继续执行 (SIGCONT)`);
+    },
   });
 
   run.steps.forEach((s) => {
@@ -1027,18 +1118,30 @@ function executeLiveMidsceneRun(run, suite, modelConfig) {
   });
 
   child.on('close', (code) => {
+    activeRunControls.delete(run.id);
     try {
       fs.unlinkSync(tmpFile);
     } catch {}
-    const ok = code === 0;
+    const ok = !manuallyStopped && code === 0;
     run.durationMs = Date.now() - startedMs;
     run.finishedAt = new Date().toISOString();
-    run.status = ok ? 'passed' : 'failed';
+    run.status = manuallyStopped ? 'stopped' : ok ? 'passed' : 'failed';
+
+    const reportFile = findMidsceneReportFilename(run.logs, startedMs);
+    if (reportFile) {
+      run.midsceneReportUrl = `/api/midscene-reports/${encodeURIComponent(reportFile)}`;
+      run.logs.push(`[${nowTime()}] 已关联官方可视化截图回放报告: ${reportFile}`);
+    }
+
     const avgMs = Math.round(run.durationMs / Math.max(1, run.steps.length));
     run.steps.forEach((s) => {
       s.status = ok ? 'passed' : 'failed';
       s.durationMs = avgMs;
-      s.message = ok ? '官方 Midscene 执行通过' : `官方 Midscene 退出码 ${code}，请查看下方日志`;
+      s.message = manuallyStopped
+        ? '任务已手动终止'
+        : ok
+        ? '官方 Midscene 执行通过（可点击上方打开官方截图回放）'
+        : `官方 Midscene 退出码 ${code}，请查看日志或官方回放报告`;
     });
     run.summary = {
       total: run.steps.length,
@@ -1047,7 +1150,11 @@ function executeLiveMidsceneRun(run, suite, modelConfig) {
       passRate: ok ? 100 : 0,
       estimatedTokens: run.steps.filter((s) => s.type !== 'runAdbShell').length * 1800,
     };
-    run.logs.push(`[${nowTime()}] Midscene 执行结束，退出码: ${code}，总耗时 ${(run.durationMs / 1000).toFixed(2)}s`);
+    run.logs.push(
+      manuallyStopped
+        ? `[${nowTime()}] Midscene 已手动终止，耗时 ${(run.durationMs / 1000).toFixed(2)}s`
+        : `[${nowTime()}] Midscene 执行结束，退出码: ${code}，总耗时 ${(run.durationMs / 1000).toFixed(2)}s`
+    );
 
     const store = readStore();
     store.reports.unshift(JSON.parse(JSON.stringify(run)));
@@ -1141,6 +1248,39 @@ app.post('/api/runs/start', (req, res) => {
   res.json(run);
 });
 
+app.get('/api/runs/active', (_req, res) => {
+  for (const run of activeRuns.values()) {
+    if (run.status === 'running' || run.status === 'paused') {
+      return res.json({ active: run });
+    }
+  }
+  return res.json({ active: null });
+});
+
+app.post('/api/runs/:id/pause', (req, res) => {
+  const ctrl = activeRunControls.get(req.params.id);
+  const run = activeRuns.get(req.params.id);
+  if (!ctrl || !run) return res.status(404).json({ ok: false, error: '当前没有运行中的任务' });
+  ctrl.pause();
+  res.json({ ok: true, run });
+});
+
+app.post('/api/runs/:id/resume', (req, res) => {
+  const ctrl = activeRunControls.get(req.params.id);
+  const run = activeRuns.get(req.params.id);
+  if (!ctrl || !run) return res.status(404).json({ ok: false, error: '当前没有已暂停的任务' });
+  ctrl.resume();
+  res.json({ ok: true, run });
+});
+
+app.post('/api/runs/:id/stop', (req, res) => {
+  const ctrl = activeRunControls.get(req.params.id);
+  const run = activeRuns.get(req.params.id);
+  if (!ctrl || !run) return res.status(404).json({ ok: false, error: '当前没有运行中的任务' });
+  ctrl.stop();
+  res.json({ ok: true, run });
+});
+
 app.get('/api/runs/:id', (req, res) => {
   const live = activeRuns.get(req.params.id);
   if (live) return res.json(live);
@@ -1148,6 +1288,16 @@ app.get('/api/runs/:id', (req, res) => {
   const saved = (store.reports || []).find((r) => r.id === req.params.id);
   if (saved) return res.json(saved);
   return res.status(404).json({ error: 'Run not found' });
+});
+
+// Serve official Midscene visual replay HTML reports (with screenshots & bounding boxes)
+app.get('/api/midscene-reports/:filename', (req, res) => {
+  const safeName = path.basename(req.params.filename || '');
+  if (!safeName.endsWith('.html')) return res.status(400).send('Invalid report file');
+  const fullPath = path.join(MIDSCENE_REPORT_DIR, safeName);
+  if (!fs.existsSync(fullPath)) return res.status(404).send('Midscene report not found');
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  return res.sendFile(fullPath);
 });
 
 // ==================== REPORTS ====================

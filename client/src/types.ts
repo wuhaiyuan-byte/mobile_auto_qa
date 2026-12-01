@@ -97,7 +97,8 @@ export interface TestReport {
   deviceSerial: string;
   deviceName: string;
   executionMode: 'live' | 'demo';
-  status: 'running' | 'passed' | 'failed';
+  status: 'running' | 'paused' | 'passed' | 'failed' | 'stopped';
+  midsceneReportUrl?: string;
   startedAt: string;
   finishedAt: string | null;
   durationMs: number;

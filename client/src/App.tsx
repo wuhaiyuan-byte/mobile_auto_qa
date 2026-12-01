@@ -19,6 +19,7 @@ export default function App() {
   const [suites, setSuites] = useState<TestSuite[]>([]);
   const [reports, setReports] = useState<TestReport[]>([]);
   const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
+  const [currentRun, setCurrentRun] = useState<TestReport | null>(null);
 
   const loadDevices = useCallback(async () => {
     const res = await api.getDevices();
@@ -62,7 +63,47 @@ export default function App() {
     api.getModelConfig().then(setModelConfig).catch(() => {});
     loadSuites().catch(() => {});
     loadReports().catch(() => {});
+    api.getActiveRun().then((res) => {
+      if (res.active) setCurrentRun(res.active);
+    }).catch(() => {});
   }, [loadDevices, loadSuites, loadReports]);
+
+  // Global polling for active/paused run so switching pages NEVER interrupts or loses the task
+  useEffect(() => {
+    if (!currentRun || (currentRun.status !== 'running' && currentRun.status !== 'paused')) return;
+    const timer = setInterval(async () => {
+      try {
+        const updated = await api.getRun(currentRun.id);
+        setCurrentRun(updated);
+        if (updated.status !== 'running' && updated.status !== 'paused') {
+          clearInterval(timer);
+          await loadReports();
+          setSelectedReportId(updated.id);
+        }
+      } catch {
+        clearInterval(timer);
+      }
+    }, 700);
+    return () => clearInterval(timer);
+  }, [currentRun?.id, currentRun?.status, loadReports]);
+
+  const handlePauseRun = async () => {
+    if (!currentRun) return;
+    const res = await api.pauseRun(currentRun.id);
+    setCurrentRun(res.run);
+  };
+
+  const handleResumeRun = async () => {
+    if (!currentRun) return;
+    const res = await api.resumeRun(currentRun.id);
+    setCurrentRun(res.run);
+  };
+
+  const handleStopRun = async () => {
+    if (!currentRun) return;
+    const res = await api.stopRun(currentRun.id);
+    setCurrentRun(res.run);
+  };
 
   const handleSaveModels = async (next: ModelConfig) => {
     const res = await api.saveModelConfig(next);
@@ -77,6 +118,10 @@ export default function App() {
         systemStatus={systemStatus}
         activeDevice={activeDevice}
         reportsCount={reports.length}
+        currentRun={currentRun}
+        onPauseRun={handlePauseRun}
+        onResumeRun={handleResumeRun}
+        onStopRun={handleStopRun}
       />
 
       <main className="flex-1 min-w-0 p-6 lg:p-8 max-w-[1440px]">
@@ -114,10 +159,11 @@ export default function App() {
             activeDevice={activeDevice}
             onSelectDevice={handleSelectDevice}
             onSuitesChanged={loadSuites}
-            onRunFinished={async (reportId) => {
-              await loadReports();
-              setSelectedReportId(reportId);
-            }}
+            currentRun={currentRun}
+            onRunStarted={(run) => setCurrentRun(run)}
+            onPauseRun={handlePauseRun}
+            onResumeRun={handleResumeRun}
+            onStopRun={handleStopRun}
             onOpenReport={(reportId) => {
               setSelectedReportId(reportId);
               setActiveNav('reports');

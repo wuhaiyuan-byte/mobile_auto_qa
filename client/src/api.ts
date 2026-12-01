@@ -151,6 +151,23 @@ export const api = {
 
   getRun: (id: string) => request<TestReport>(`/api/runs/${encodeURIComponent(id)}`),
 
+  getActiveRun: () => request<{ active: TestReport | null }>('/api/runs/active'),
+
+  pauseRun: (id: string) =>
+    request<{ ok: boolean; run: TestReport }>(`/api/runs/${encodeURIComponent(id)}/pause`, {
+      method: 'POST',
+    }),
+
+  resumeRun: (id: string) =>
+    request<{ ok: boolean; run: TestReport }>(`/api/runs/${encodeURIComponent(id)}/resume`, {
+      method: 'POST',
+    }),
+
+  stopRun: (id: string) =>
+    request<{ ok: boolean; run: TestReport }>(`/api/runs/${encodeURIComponent(id)}/stop`, {
+      method: 'POST',
+    }),
+
   getReports: () => request<TestReport[]>('/api/reports'),
 
   deleteReport: (id: string) =>

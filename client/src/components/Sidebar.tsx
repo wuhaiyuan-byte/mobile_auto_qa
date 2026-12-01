@@ -6,8 +6,12 @@ import {
   PlaySquare,
   FileBarChart2,
   Terminal,
+  Pause,
+  Play,
+  Square,
+  Loader2,
 } from 'lucide-react';
-import type { DeviceItem, NavKey, SystemStatus } from '../types';
+import type { DeviceItem, NavKey, SystemStatus, TestReport } from '../types';
 
 interface SidebarProps {
   activeNav: NavKey;
@@ -15,6 +19,10 @@ interface SidebarProps {
   systemStatus: SystemStatus | null;
   activeDevice: DeviceItem | null;
   reportsCount: number;
+  currentRun: TestReport | null;
+  onPauseRun: () => void;
+  onResumeRun: () => void;
+  onStopRun: () => void;
 }
 
 const NAV_ITEMS: { key: NavKey; label: string; sub: string; icon: React.ElementType }[] = [
@@ -31,7 +39,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
   systemStatus,
   activeDevice,
   reportsCount,
+  currentRun,
+  onPauseRun,
+  onResumeRun,
+  onStopRun,
 }) => {
+  const isRunActive = currentRun && (currentRun.status === 'running' || currentRun.status === 'paused');
   return (
     <aside className="w-64 shrink-0 bg-white border-r border-zinc-200 flex flex-col justify-between h-screen sticky top-0 select-none">
       <div>
@@ -95,8 +108,54 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </nav>
       </div>
 
-      {/* Bottom Environment Status */}
+      {/* Bottom Environment Status + Global Background Task Card */}
       <div className="p-4 border-t border-zinc-200 bg-zinc-50/70 space-y-2.5">
+        {isRunActive && (
+          <div className="p-2.5 rounded-md bg-zinc-950 text-white space-y-2">
+            <div
+              onClick={() => onSelectNav('studio')}
+              className="flex items-center justify-between gap-2 cursor-pointer"
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                {currentRun.status === 'running' ? (
+                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                ) : (
+                  <Pause className="w-3 h-3 shrink-0 text-zinc-400" />
+                )}
+                <span className="text-[11px] font-medium truncate">{currentRun.suiteName}</span>
+              </div>
+              <span className="text-[9px] font-mono uppercase px-1 py-0.5 rounded bg-zinc-800 text-zinc-300">
+                {currentRun.status === 'running' ? 'RUN' : 'PAUSED'}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {currentRun.status === 'running' ? (
+                <button
+                  onClick={onPauseRun}
+                  className="flex-1 inline-flex items-center justify-center gap-1 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] font-medium"
+                >
+                  <Pause className="w-2.5 h-2.5" />
+                  暂停
+                </button>
+              ) : (
+                <button
+                  onClick={onResumeRun}
+                  className="flex-1 inline-flex items-center justify-center gap-1 py-1 rounded bg-white text-zinc-950 hover:bg-zinc-200 text-[10px] font-medium"
+                >
+                  <Play className="w-2.5 h-2.5" />
+                  继续
+                </button>
+              )}
+              <button
+                onClick={onStopRun}
+                className="flex-1 inline-flex items-center justify-center gap-1 py-1 rounded border border-zinc-700 hover:bg-zinc-800 text-[10px] font-medium text-zinc-200"
+              >
+                <Square className="w-2.5 h-2.5" />
+                终止
+              </button>
+            </div>
+          </div>
+        )}
         <div className="flex items-center justify-between text-[11px]">
           <span className="text-zinc-500 flex items-center gap-1.5">
             <Terminal className="w-3.5 h-3.5" />

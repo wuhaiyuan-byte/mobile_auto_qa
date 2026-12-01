@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react';
 import {
   Plus,
   Play,
+  Pause,
+  Square,
   Trash2,
   ArrowUp,
   ArrowDown,
@@ -14,6 +16,7 @@ import {
   Loader2,
   CheckCircle2,
   XCircle,
+  ExternalLink,
 } from 'lucide-react';
 import { api } from '../api';
 import type { DeviceItem, StepType, TestReport, TestStep, TestSuite } from '../types';
@@ -24,7 +27,11 @@ interface TestStudioPageProps {
   activeDevice: DeviceItem | null;
   onSelectDevice: (d: DeviceItem) => void;
   onSuitesChanged: () => Promise<void>;
-  onRunFinished: (reportId: string) => Promise<void>;
+  currentRun: TestReport | null;
+  onRunStarted: (run: TestReport) => void;
+  onPauseRun: () => void;
+  onResumeRun: () => void;
+  onStopRun: () => void;
   onOpenReport: (reportId: string) => void;
 }
 
@@ -41,7 +48,11 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
   activeDevice,
   onSelectDevice,
   onSuitesChanged,
-  onRunFinished,
+  currentRun,
+  onRunStarted,
+  onPauseRun,
+  onResumeRun,
+  onStopRun,
   onOpenReport,
 }) => {
   const [selectedSuiteId, setSelectedSuiteId] = useState<string>(suites[0]?.id || '');
@@ -54,7 +65,10 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
   const [execMode, setExecMode] = useState<'demo' | 'live'>(
     activeDevice?.mode === 'demo' ? 'demo' : 'live'
   );
-  const [currentRun, setCurrentRun] = useState<TestReport | null>(null);
+
+  const isRunning = currentRun?.status === 'running';
+  const isPaused = currentRun?.status === 'paused';
+  const isActive = isRunning || isPaused;
 
   useEffect(() => {
     if (!selectedSuiteId && suites.length > 0) {
@@ -71,24 +85,6 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
       setExecMode(activeDevice.mode === 'demo' ? 'demo' : 'live');
     }
   }, [activeDevice]);
-
-  // Poll active run while running
-  useEffect(() => {
-    if (!currentRun || currentRun.status !== 'running') return;
-    const timer = setInterval(async () => {
-      try {
-        const updated = await api.getRun(currentRun.id);
-        setCurrentRun(updated);
-        if (updated.status !== 'running') {
-          clearInterval(timer);
-          await onRunFinished(updated.id);
-        }
-      } catch {
-        clearInterval(timer);
-      }
-    }, 650);
-    return () => clearInterval(timer);
-  }, [currentRun, onRunFinished]);
 
   const refreshYaml = async (suiteId: string) => {
     const res = await api.getSuiteYaml(suiteId, activeDevice?.serial || 'YOUR_DEVICE_ID');
@@ -184,7 +180,7 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
       deviceName: activeDevice?.name || '虚拟演示机',
       executionMode: execMode,
     });
-    setCurrentRun(run);
+    onRunStarted(run);
   };
 
   return (
@@ -219,18 +215,43 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
             ))}
           </select>
 
-          <button
-            onClick={handleStartRun}
-            disabled={!draft || currentRun?.status === 'running'}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
-          >
-            {currentRun?.status === 'running' ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
+          {!isActive ? (
+            <button
+              onClick={handleStartRun}
+              disabled={!draft}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
+            >
               <Play className="w-3.5 h-3.5" />
-            )}
-            {currentRun?.status === 'running' ? '正在执行...' : '运行当前套件'}
-          </button>
+              运行当前套件
+            </button>
+          ) : (
+            <>
+              {isRunning ? (
+                <button
+                  onClick={onPauseRun}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-zinc-950 bg-white text-zinc-950 text-xs font-medium hover:bg-zinc-100"
+                >
+                  <Pause className="w-3.5 h-3.5" />
+                  暂停
+                </button>
+              ) : (
+                <button
+                  onClick={onResumeRun}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  继续执行
+                </button>
+              )}
+              <button
+                onClick={onStopRun}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800"
+              >
+                <Square className="w-3.5 h-3.5" />
+                终止任务
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -460,14 +481,27 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                 MODE: {execMode === 'demo' ? 'DEMO SIMULATION' : 'LIVE MIDSCENE CLI'}
               </div>
             </div>
-            {currentRun && currentRun.status !== 'running' && (
-              <button
-                onClick={() => onOpenReport(currentRun.id)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-zinc-950 text-white text-[11px] font-medium hover:bg-zinc-800"
-              >
-                <FileBarChart2 className="w-3 h-3" />
-                导出报告
-              </button>
+            {currentRun && !isActive && (
+              <div className="flex items-center gap-1.5">
+                {currentRun.midsceneReportUrl && (
+                  <a
+                    href={currentRun.midsceneReportUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-zinc-950 text-zinc-950 text-[11px] font-medium hover:bg-zinc-950 hover:text-white transition-colors"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    截图回放
+                  </a>
+                )}
+                <button
+                  onClick={() => onOpenReport(currentRun.id)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-zinc-950 text-white text-[11px] font-medium hover:bg-zinc-800"
+                >
+                  <FileBarChart2 className="w-3 h-3" />
+                  查看报告
+                </button>
+              </div>
             )}
           </div>
 
