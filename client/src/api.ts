@@ -1,0 +1,110 @@
+import type { DeviceItem, ModelConfig, SystemStatus, TestReport, TestSuite } from './types';
+
+async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json' },
+    ...options,
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getSystemStatus: () => request<SystemStatus>('/api/system/status'),
+
+  getDevices: () =>
+    request<{ adbInstalled: boolean; adbVersion: string | null; devices: DeviceItem[] }>('/api/devices'),
+
+  connectWifi: (payload: { ip: string; port: number; name?: string; save?: boolean }) =>
+    request<{ ok: boolean; message: string; target?: string }>('/api/devices/connect', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  pairWifi: (payload: { ip: string; port: number; pairingCode: string }) =>
+    request<{ ok: boolean; message: string }>('/api/devices/pair', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  disconnectWifi: (target?: string) =>
+    request<{ ok: boolean; message: string }>('/api/devices/disconnect', {
+      method: 'POST',
+      body: JSON.stringify({ target }),
+    }),
+
+  enableTcpip: (serial: string, port = 5555) =>
+    request<{ ok: boolean; message: string }>('/api/devices/tcpip', {
+      method: 'POST',
+      body: JSON.stringify({ serial, port }),
+    }),
+
+  deleteSavedDevice: (id: string) =>
+    request<{ ok: boolean }>(`/api/devices/saved/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  deviceAction: (serial: string, action: Record<string, unknown>) =>
+    request<{ ok: boolean; message: string }>(`/api/devices/${encodeURIComponent(serial)}/action`, {
+      method: 'POST',
+      body: JSON.stringify(action),
+    }),
+
+  getModelConfig: () => request<ModelConfig>('/api/config/models'),
+
+  saveModelConfig: (config: ModelConfig) =>
+    request<{ ok: boolean; modelConfig: ModelConfig }>('/api/config/models', {
+      method: 'PUT',
+      body: JSON.stringify(config),
+    }),
+
+  testModelConnection: (slot: { baseUrl: string; apiKey: string; modelName: string }) =>
+    request<{ ok: boolean; latencyMs?: number; message: string }>('/api/config/models/test', {
+      method: 'POST',
+      body: JSON.stringify(slot),
+    }),
+
+  getModelEnvText: async () => {
+    const res = await fetch('/api/config/models/env');
+    return res.text();
+  },
+
+  getSuites: () => request<TestSuite[]>('/api/suites'),
+
+  createSuite: (suite: Partial<TestSuite>) =>
+    request<TestSuite>('/api/suites', { method: 'POST', body: JSON.stringify(suite) }),
+
+  updateSuite: (id: string, suite: Partial<TestSuite>) =>
+    request<TestSuite>(`/api/suites/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(suite),
+    }),
+
+  deleteSuite: (id: string) =>
+    request<{ ok: boolean }>(`/api/suites/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  getSuiteYaml: (id: string, deviceSerial: string) =>
+    request<{ yaml: string }>(`/api/suites/${encodeURIComponent(id)}/yaml`, {
+      method: 'POST',
+      body: JSON.stringify({ deviceSerial }),
+    }),
+
+  startRun: (payload: {
+    suiteId: string;
+    deviceSerial: string;
+    deviceName: string;
+    executionMode: 'live' | 'demo';
+  }) =>
+    request<TestReport>('/api/runs/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getRun: (id: string) => request<TestReport>(`/api/runs/${encodeURIComponent(id)}`),
+
+  getReports: () => request<TestReport[]>('/api/reports'),
+
+  deleteReport: (id: string) =>
+    request<{ ok: boolean }>(`/api/reports/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+};

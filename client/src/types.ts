@@ -1,0 +1,108 @@
+export type NavKey = 'overview' | 'devices' | 'models' | 'studio' | 'reports';
+
+export interface SystemStatus {
+  platform: string;
+  arch: string;
+  hostname: string;
+  nodeVersion: string;
+  adb: {
+    installed: boolean;
+    version: string | null;
+    error: string | null;
+  };
+  serverTime: string;
+}
+
+export interface DeviceItem {
+  id: string;
+  name: string;
+  serial: string;
+  mode: 'usb' | 'wifi' | 'demo';
+  ip?: string;
+  port?: number | null;
+  note?: string;
+  online: boolean;
+  state: string;
+  isEphemeral?: boolean;
+}
+
+export interface ModelSlot {
+  enabled?: boolean;
+  baseUrl: string;
+  apiKey: string;
+  modelName: string;
+  family: string;
+}
+
+export interface ModelConfig {
+  preset: string;
+  defaultModel: ModelSlot;
+  insight: ModelSlot;
+  locate: ModelSlot;
+  options: {
+    enableCache: boolean;
+    debugAiProfile: boolean;
+    httpsProxy: string;
+    stepDelayMs: number;
+  };
+}
+
+export type StepType = 'ai' | 'aiAssert' | 'aiQuery' | 'runAdbShell';
+
+export interface TestStep {
+  id: string;
+  type: StepType;
+  content: string;
+  note?: string;
+}
+
+export interface TestSuite {
+  id: string;
+  name: string;
+  miniAppName: string;
+  description: string;
+  updatedAt: string;
+  steps: TestStep[];
+}
+
+export interface RunStepResult {
+  id: string;
+  index: number;
+  type: StepType;
+  content: string;
+  status: 'pending' | 'running' | 'passed' | 'failed';
+  durationMs: number;
+  roleUsed: string;
+  modelUsed: string;
+  tokens: number;
+  message: string;
+}
+
+export interface TestReport {
+  id: string;
+  suiteId: string;
+  suiteName: string;
+  miniAppName: string;
+  deviceSerial: string;
+  deviceName: string;
+  executionMode: 'live' | 'demo';
+  status: 'running' | 'passed' | 'failed';
+  startedAt: string;
+  finishedAt: string | null;
+  durationMs: number;
+  modelSnapshot: {
+    planning: string;
+    insight: string;
+    locate: string;
+    cacheEnabled: boolean;
+  };
+  summary: {
+    total: number;
+    passed: number;
+    failed: number;
+    passRate: number;
+    estimatedTokens: number;
+  };
+  steps: RunStepResult[];
+  logs: string[];
+}

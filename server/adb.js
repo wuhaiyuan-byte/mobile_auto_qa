@@ -1,0 +1,304 @@
+const { execFile } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+function resolveAdbBinary() {
+  const candidates = [
+    process.env.MIDSCENE_ADB_PATH,
+    process.env.ADB_PATH,
+    path.join(os.homedir(), 'opencode', 'android-sdk', 'platform-tools', 'adb'),
+    path.join(os.homedir(), 'Android', 'Sdk', 'platform-tools', 'adb'),
+    path.join(os.homedir(), 'Library', 'Android', 'sdk', 'platform-tools', 'adb'),
+    '/usr/bin/adb',
+    '/usr/local/bin/adb',
+    '/opt/homebrew/bin/adb',
+  ].filter(Boolean);
+
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {}
+  }
+  return 'adb';
+}
+
+const ADB_BIN = resolveAdbBinary();
+
+function runAdb(args, options = {}) {
+  const timeout = options.timeout || 12000;
+  return new Promise((resolve) => {
+    execFile(
+      ADB_BIN,
+      args,
+      {
+        timeout,
+        encoding: options.encoding || 'utf8',
+        maxBuffer: 25 * 1024 * 1024,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          resolve({
+            ok: false,
+            code: err.code,
+            stdout: stdout || '',
+            stderr: stderr || err.message || 'ADB command failed',
+          });
+        } else {
+          resolve({
+            ok: true,
+            code: 0,
+            stdout: stdout || '',
+            stderr: stderr || '',
+          });
+        }
+      }
+    );
+  });
+}
+
+async function checkAdbInstalled() {
+  const res = await runAdb(['version'], { timeout: 4000 });
+  if (!res.ok) {
+    return { installed: false, version: null, error: res.stderr };
+  }
+  const firstLine = (res.stdout || '').split('\n')[0] || 'adb available';
+  return { installed: true, version: firstLine.trim(), error: null };
+}
+
+async function listLiveDevices() {
+  const res = await runAdb(['devices', '-l'], { timeout: 6000 });
+  if (!res.ok) {
+    return { ok: false, devices: [], error: res.stderr };
+  }
+  const lines = res.stdout.split('\n').slice(1);
+  const devices = [];
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(/\s+/);
+    const serial = parts[0];
+    const state = parts[1] || 'unknown';
+    const meta = {};
+    for (const token of parts.slice(2)) {
+      const [k, v] = token.split(':');
+      if (k && v) meta[k] = v;
+    }
+    const isWifi = /^\d{1,3}(\.\d{1,3}){3}:\d+$/.test(serial) || serial.includes('_adb-tls-connect');
+    devices.push({
+      serial,
+      state,
+      mode: isWifi ? 'wifi' : 'usb',
+      model: meta.model || meta.product || 'Android Device',
+      transportId: meta.transport_id || '',
+    });
+  }
+  return { ok: true, devices };
+}
+
+function isValidHostPort(ip, port) {
+  const ipOk = /^[a-zA-Z0-9._-]+$/.test(String(ip || '').trim());
+  const portNum = Number(port);
+  return ipOk && Number.isInteger(portNum) && portNum > 0 && portNum <= 65535;
+}
+
+async function connectWifi(ip, port = 5555) {
+  if (!isValidHostPort(ip, port)) {
+    return { ok: false, message: 'IP 或端口格式无效' };
+  }
+  const target = `${String(ip).trim()}:${Number(port)}`;
+  const res = await runAdb(['connect', target], { timeout: 10000 });
+  const output = `${res.stdout} ${res.stderr}`.trim();
+  const connected = res.ok && /connected to|already connected/i.test(output);
+  return {
+    ok: connected,
+    target,
+    message: output || (connected ? `已连接 ${target}` : `无法连接 ${target}`),
+  };
+}
+
+async function pairWifi(ip, port, pairingCode) {
+  if (!isValidHostPort(ip, port)) {
+    return { ok: false, message: '配对 IP 或端口格式无效' };
+  }
+  const code = String(pairingCode || '').trim();
+  if (!/^\d{4,8}$/.test(code)) {
+    return { ok: false, message: '配对码应为 6 位数字' };
+  }
+  const target = `${String(ip).trim()}:${Number(port)}`;
+  const res = await runAdb(['pair', target, code], { timeout: 12000 });
+  const output = `${res.stdout} ${res.stderr}`.trim();
+  const paired = res.ok && /successfully paired/i.test(output);
+  return {
+    ok: paired,
+    target,
+    message: output || (paired ? `配对成功 ${target}` : `配对失败 ${target}`),
+  };
+}
+
+async function disconnectWifi(target) {
+  const args = target ? ['disconnect', String(target).trim()] : ['disconnect'];
+  const res = await runAdb(args, { timeout: 6000 });
+  return {
+    ok: res.ok,
+    message: `${res.stdout} ${res.stderr}`.trim() || '已断开连接',
+  };
+}
+
+async function enableTcpip(serial, port = 5555) {
+  const portNum = Number(port);
+  if (!serial || !Number.isInteger(portNum) || portNum <= 0 || portNum > 65535) {
+    return { ok: false, message: '无效的设备序列号或端口' };
+  }
+  const res = await runAdb(['-s', String(serial), 'tcpip', String(portNum)], { timeout: 8000 });
+  const output = `${res.stdout} ${res.stderr}`.trim();
+  return {
+    ok: res.ok && !/error:/i.test(output),
+    message: output || `已在端口 ${portNum} 开启无线 ADB，请拔掉 USB 并使用局域网 IP:${portNum} 连接`,
+  };
+}
+
+async function captureScreenshot(serial) {
+  return new Promise((resolve) => {
+    execFile(
+      ADB_BIN,
+      ['-s', String(serial), 'exec-out', 'screencap', '-p'],
+      { encoding: 'buffer', timeout: 10000, maxBuffer: 25 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err || !stdout || stdout.length < 100) {
+          resolve({ ok: false, error: (stderr && stderr.toString()) || (err && err.message) || '截屏失败' });
+        } else {
+          resolve({ ok: true, buffer: stdout, contentType: 'image/png' });
+        }
+      }
+    );
+  });
+}
+
+async function performDeviceAction(serial, action) {
+  const s = String(serial);
+  let args = null;
+  switch (action.type) {
+    case 'tap': {
+      const x = Math.round(Number(action.x));
+      const y = Math.round(Number(action.y));
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return { ok: false, message: '无效坐标' };
+      args = ['-s', s, 'shell', 'input', 'tap', String(x), String(y)];
+      break;
+    }
+    case 'swipe': {
+      const coords = [action.x1, action.y1, action.x2, action.y2].map((v) => Math.round(Number(v)));
+      if (coords.some((v) => !Number.isFinite(v))) return { ok: false, message: '无效滑动坐标' };
+      const dur = Math.round(Number(action.duration || 300));
+      args = ['-s', s, 'shell', 'input', 'swipe', ...coords.map(String), String(dur)];
+      break;
+    }
+    case 'home':
+      args = ['-s', s, 'shell', 'input', 'keyevent', '3'];
+      break;
+    case 'back':
+      args = ['-s', s, 'shell', 'input', 'keyevent', '4'];
+      break;
+    case 'wakeup':
+      args = ['-s', s, 'shell', 'input', 'keyevent', '224'];
+      break;
+    case 'launch_wechat':
+      args = ['-s', s, 'shell', 'am', 'start', '-n', 'com.tencent.mm/.ui.LauncherUI'];
+      break;
+    default:
+      return { ok: false, message: `未知操作类型: ${action.type}` };
+  }
+  const res = await runAdb(args, { timeout: 8000 });
+  return {
+    ok: res.ok,
+    message: res.ok ? `指令已执行: ${action.type}` : res.stderr,
+  };
+}
+
+function generateDemoScreenSvg(state = {}) {
+  const timeStr = new Date().toTimeString().slice(0, 5);
+  const lastAction = state.lastAction || '就绪 · 等待指令';
+  const tapMarker =
+    typeof state.lastX === 'number' && typeof state.lastY === 'number'
+      ? `<circle cx="${Math.round((state.lastX / 1080) * 360)}" cy="${Math.round((state.lastY / 2400) * 780)}" r="16" fill="none" stroke="#18181b" stroke-width="2" stroke-dasharray="4 3"/>
+         <circle cx="${Math.round((state.lastX / 1080) * 360)}" cy="${Math.round((state.lastY / 2400) * 780)}" r="4" fill="#18181b"/>`
+      : '';
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="360" height="780" viewBox="0 0 360 780">
+  <rect width="360" height="780" fill="#fafafa"/>
+  <!-- Status bar -->
+  <rect width="360" height="36" fill="#ffffff"/>
+  <text x="20" y="23" font-family="monospace" font-size="12" fill="#18181b" font-weight="600">${timeStr}</text>
+  <text x="275" y="23" font-family="monospace" font-size="11" fill="#52525b">5G  98%</text>
+  <line x1="0" y1="36" x2="360" y2="36" stroke="#e4e4e7"/>
+
+  <!-- MiniApp Header -->
+  <rect y="36" width="360" height="52" fill="#ffffff"/>
+  <text x="20" y="68" font-family="sans-serif" font-size="16" font-weight="700" fill="#09090b">示例商城小程序</text>
+  <rect x="268" y="48" width="76" height="28" rx="14" fill="#f4f4f5" stroke="#d4d4d8"/>
+  <circle cx="290" cy="62" r="2.5" fill="#18181b"/>
+  <circle cx="298" cy="62" r="3.5" fill="#18181b"/>
+  <circle cx="306" cy="62" r="2.5" fill="#18181b"/>
+  <line x1="316" y1="54" x2="316" y2="70" stroke="#d4d4d8"/>
+  <circle cx="329" cy="62" r="5" fill="none" stroke="#18181b" stroke-width="1.5"/>
+  <circle cx="329" cy="62" r="2" fill="#18181b"/>
+  <line x1="0" y1="88" x2="360" y2="88" stroke="#e4e4e7"/>
+
+  <!-- Search bar -->
+  <rect x="16" y="102" width="328" height="38" rx="6" fill="#ffffff" stroke="#d4d4d8"/>
+  <text x="32" y="126" font-family="sans-serif" font-size="13" fill="#71717a">搜索商品 · 如“拿铁咖啡”</text>
+
+  <!-- Hero Banner -->
+  <rect x="16" y="154" width="328" height="128" rx="8" fill="#18181b"/>
+  <text x="34" y="196" font-family="monospace" font-size="11" fill="#a1a1aa">SEASONAL COLLECTION // 2026</text>
+  <text x="34" y="226" font-family="sans-serif" font-size="22" font-weight="700" fill="#ffffff">极简精品咖啡季</text>
+  <rect x="34" y="242" width="88" height="24" rx="4" fill="#ffffff"/>
+  <text x="52" y="258" font-family="sans-serif" font-size="11" font-weight="600" fill="#09090b">立即选购 →</text>
+
+  <!-- Product Grid -->
+  <text x="16" y="312" font-family="sans-serif" font-size="14" font-weight="700" fill="#18181b">热门推荐</text>
+
+  <rect x="16" y="326" width="156" height="176" rx="8" fill="#ffffff" stroke="#e4e4e7"/>
+  <rect x="28" y="338" width="132" height="88" rx="4" fill="#f4f4f5"/>
+  <text x="64" y="386" font-family="monospace" font-size="11" fill="#71717a">ITEM #01</text>
+  <text x="28" y="450" font-family="sans-serif" font-size="13" font-weight="600" fill="#18181b">冰生椰拿铁 480ml</text>
+  <text x="28" y="484" font-family="monospace" font-size="15" font-weight="700" fill="#09090b">¥19.9</text>
+  <rect x="128" y="468" width="32" height="22" rx="4" fill="#18181b"/>
+  <text x="140" y="483" font-family="sans-serif" font-size="14" fill="#ffffff">+</text>
+
+  <rect x="188" y="326" width="156" height="176" rx="8" fill="#ffffff" stroke="#e4e4e7"/>
+  <rect x="200" y="338" width="132" height="88" rx="4" fill="#f4f4f5"/>
+  <text x="236" y="386" font-family="monospace" font-size="11" fill="#71717a">ITEM #02</text>
+  <text x="200" y="450" font-family="sans-serif" font-size="13" font-weight="600" fill="#18181b">冷萃黑咖啡 350ml</text>
+  <text x="200" y="484" font-family="monospace" font-size="15" font-weight="700" fill="#09090b">¥16.0</text>
+  <rect x="300" y="468" width="32" height="22" rx="4" fill="#18181b"/>
+  <text x="312" y="483" font-family="sans-serif" font-size="14" fill="#ffffff">+</text>
+
+  <!-- Demo Telemetry Strip -->
+  <rect x="16" y="524" width="328" height="72" rx="8" fill="#f4f4f5" stroke="#d4d4d8" stroke-dasharray="4 2"/>
+  <text x="30" y="548" font-family="monospace" font-size="10" fill="#71717a">DEMO DEVICE TELEMETRY (1080×2400)</text>
+  <text x="30" y="574" font-family="sans-serif" font-size="12" font-weight="600" fill="#18181b">${lastAction.replace(/[<>&"]/g, '')}</text>
+
+  <!-- Bottom Tab Bar -->
+  <rect y="716" width="360" height="64" fill="#ffffff"/>
+  <line x1="0" y1="716" x2="360" y2="716" stroke="#e4e4e7"/>
+  <text x="38" y="752" font-family="sans-serif" font-size="12" font-weight="700" fill="#09090b">首页</text>
+  <text x="128" y="752" font-family="sans-serif" font-size="12" fill="#71717a">分类</text>
+  <text x="210" y="752" font-family="sans-serif" font-size="12" fill="#71717a">购物车 (1)</text>
+  <text x="304" y="752" font-family="sans-serif" font-size="12" fill="#71717a">我的</text>
+  ${tapMarker}
+</svg>`;
+}
+
+module.exports = {
+  ADB_BIN,
+  checkAdbInstalled,
+  listLiveDevices,
+  connectWifi,
+  pairWifi,
+  disconnectWifi,
+  enableTcpip,
+  captureScreenshot,
+  performDeviceAction,
+  generateDemoScreenSvg,
+};

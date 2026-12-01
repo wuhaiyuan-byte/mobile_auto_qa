@@ -1,0 +1,661 @@
+const express = require('express');
+const cors = require('cors');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const yaml = require('js-yaml');
+const { spawn } = require('child_process');
+const { readStore, writeStore } = require('./store');
+const adb = require('./adb');
+const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3080;
+
+app.use(cors());
+app.use(express.json({ limit: '10mb' }));
+
+// In-memory state for active test runs & demo device telemetry
+const activeRuns = new Map();
+const demoState = { lastAction: '就绪 · 等待指令', lastX: null, lastY: null };
+
+function nowTime() {
+  return new Date().toTimeString().slice(0, 8);
+}
+
+function buildEnvLines(modelConfig) {
+  const lines = [];
+  const d = modelConfig.defaultModel || {};
+  lines.push('# === 1. 默认 / 规划模型 (DEFAULT & PLANNING) ===');
+  lines.push(`MIDSCENE_MODEL_BASE_URL="${d.baseUrl || ''}"`);
+  lines.push(`MIDSCENE_MODEL_API_KEY="${d.apiKey || ''}"`);
+  lines.push(`MIDSCENE_MODEL_NAME="${d.modelName || ''}"`);
+  lines.push(`MIDSCENE_MODEL_FAMILY="${d.family || 'openai'}"`);
+  lines.push('');
+
+  if (modelConfig.insight?.enabled) {
+    const i = modelConfig.insight;
+    lines.push('# === 2. 读图与断言模型 (INSIGHT) ===');
+    lines.push(`MIDSCENE_INSIGHT_MODEL_BASE_URL="${i.baseUrl || d.baseUrl || ''}"`);
+    lines.push(`MIDSCENE_INSIGHT_MODEL_API_KEY="${i.apiKey || d.apiKey || ''}"`);
+    lines.push(`MIDSCENE_INSIGHT_MODEL_NAME="${i.modelName || d.modelName || ''}"`);
+    lines.push(`MIDSCENE_INSIGHT_MODEL_FAMILY="${i.family || 'openai'}"`);
+    lines.push('');
+  }
+
+  if (modelConfig.locate?.enabled) {
+    const l = modelConfig.locate;
+    lines.push('# === 3. 精准点击定位模型 (LOCATE / Grounding) ===');
+    lines.push(`MIDSCENE_LOCATE_MODEL_BASE_URL="${l.baseUrl || ''}"`);
+    lines.push(`MIDSCENE_LOCATE_MODEL_API_KEY="${l.apiKey || ''}"`);
+    lines.push(`MIDSCENE_LOCATE_MODEL_NAME="${l.modelName || ''}"`);
+    lines.push(`MIDSCENE_LOCATE_MODEL_FAMILY="${l.family || 'qwen3-vl'}"`);
+    lines.push('');
+  }
+
+  lines.push('# === 4. 优化与网络选项 ===');
+  if (modelConfig.options?.debugAiProfile) {
+    lines.push('MIDSCENE_DEBUG_AI_PROFILE=1');
+  }
+  if (modelConfig.options?.httpsProxy) {
+    lines.push(`HTTPS_PROXY="${modelConfig.options.httpsProxy}"`);
+    lines.push(`HTTP_PROXY="${modelConfig.options.httpsProxy}"`);
+  }
+  return lines.join('\n');
+}
+
+function buildEnvObject(modelConfig) {
+  const env = { ...process.env };
+  const d = modelConfig.defaultModel || {};
+  if (d.baseUrl) env.MIDSCENE_MODEL_BASE_URL = d.baseUrl;
+  if (d.apiKey) env.MIDSCENE_MODEL_API_KEY = d.apiKey;
+  if (d.modelName) env.MIDSCENE_MODEL_NAME = d.modelName;
+  if (d.family) env.MIDSCENE_MODEL_FAMILY = d.family;
+
+  if (modelConfig.insight?.enabled) {
+    const i = modelConfig.insight;
+    env.MIDSCENE_INSIGHT_MODEL_BASE_URL = i.baseUrl || d.baseUrl || '';
+    env.MIDSCENE_INSIGHT_MODEL_API_KEY = i.apiKey || d.apiKey || '';
+    env.MIDSCENE_INSIGHT_MODEL_NAME = i.modelName || d.modelName || '';
+    env.MIDSCENE_INSIGHT_MODEL_FAMILY = i.family || 'openai';
+  }
+
+  if (modelConfig.locate?.enabled) {
+    const l = modelConfig.locate;
+    env.MIDSCENE_LOCATE_MODEL_BASE_URL = l.baseUrl || '';
+    env.MIDSCENE_LOCATE_MODEL_API_KEY = l.apiKey || '';
+    env.MIDSCENE_LOCATE_MODEL_NAME = l.modelName || '';
+    env.MIDSCENE_LOCATE_MODEL_FAMILY = l.family || 'qwen3-vl';
+  }
+
+  if (modelConfig.options?.debugAiProfile) {
+    env.MIDSCENE_DEBUG_AI_PROFILE = '1';
+  }
+  if (modelConfig.options?.httpsProxy) {
+    env.HTTPS_PROXY = modelConfig.options.httpsProxy;
+    env.HTTP_PROXY = modelConfig.options.httpsProxy;
+  }
+  if (adb.ADB_BIN && adb.ADB_BIN !== 'adb') {
+    env.MIDSCENE_ADB_PATH = adb.ADB_BIN;
+    env.PATH = `${path.dirname(adb.ADB_BIN)}:${env.PATH || ''}`;
+  }
+  return env;
+}
+
+function buildMidsceneYaml(suite, deviceSerial, enableCache) {
+  const flow = (suite.steps || []).map((st) => {
+    if (st.type === 'runAdbShell') return { runAdbShell: st.content };
+    if (st.type === 'aiAssert') return { aiAssert: st.content };
+    if (st.type === 'aiQuery') return { aiQuery: st.content };
+    return { ai: st.content };
+  });
+
+  const doc = {
+    android: {
+      deviceId: deviceSerial || 'YOUR_DEVICE_ID',
+    },
+    ...(enableCache ? { cache: { id: suite.id || 'default-suite' } } : {}),
+    tasks: [
+      {
+        name: suite.name || '小程序自动化测试',
+        flow,
+      },
+    ],
+  };
+
+  return yaml.dump(doc, { lineWidth: 120, noRefs: true });
+}
+
+// ==================== SYSTEM ====================
+app.get('/api/system/status', async (_req, res) => {
+  const adbInfo = await adb.checkAdbInstalled();
+  res.json({
+    platform: os.platform(),
+    arch: os.arch(),
+    hostname: os.hostname(),
+    nodeVersion: process.version,
+    adb: adbInfo,
+    serverTime: new Date().toISOString(),
+  });
+});
+
+// ==================== DEVICES ====================
+app.get('/api/devices', async (_req, res) => {
+  const store = readStore();
+  const adbInfo = await adb.checkAdbInstalled();
+  const liveRes = adbInfo.installed ? await adb.listLiveDevices() : { ok: false, devices: [] };
+
+  const liveMap = new Map();
+  for (const d of liveRes.devices || []) {
+    liveMap.set(d.serial, d);
+  }
+
+  const saved = (store.savedDevices || []).map((d) => {
+    const live = liveMap.get(d.serial);
+    return {
+      ...d,
+      online: d.mode === 'demo' ? true : live?.state === 'device',
+      state: d.mode === 'demo' ? 'demo' : live?.state || 'offline',
+    };
+  });
+
+  // Also include live devices that are not in saved list
+  const savedSerials = new Set(saved.map((s) => s.serial));
+  const discovered = (liveRes.devices || [])
+    .filter((d) => !savedSerials.has(d.serial))
+    .map((d) => ({
+      id: `live-${d.serial}`,
+      name: `${d.model} (${d.mode === 'wifi' ? 'Wi-Fi' : 'USB'})`,
+      serial: d.serial,
+      mode: d.mode,
+      ip: d.mode === 'wifi' ? d.serial.split(':')[0] : '',
+      port: d.mode === 'wifi' ? Number(d.serial.split(':')[1]) || 5555 : null,
+      online: d.state === 'device',
+      state: d.state,
+      isEphemeral: true,
+    }));
+
+  res.json({
+    adbInstalled: adbInfo.installed,
+    adbVersion: adbInfo.version,
+    devices: [...discovered, ...saved],
+  });
+});
+
+app.post('/api/devices/connect', async (req, res) => {
+  const { ip, port = 5555, name, save = true } = req.body || {};
+  const result = await adb.connectWifi(ip, port);
+  if (save && ip) {
+    const store = readStore();
+    const serial = `${String(ip).trim()}:${Number(port) || 5555}`;
+    const exists = store.savedDevices.find((d) => d.serial === serial);
+    if (!exists) {
+      store.savedDevices.push({
+        id: `wifi-${Date.now()}`,
+        name: name?.trim() || `Wi-Fi 测试机 (${ip})`,
+        serial,
+        mode: 'wifi',
+        ip: String(ip).trim(),
+        port: Number(port) || 5555,
+        note: '通过局域网无线 ADB 添加',
+        createdAt: new Date().toISOString(),
+      });
+      writeStore(store);
+    }
+  }
+  res.json(result);
+});
+
+app.post('/api/devices/pair', async (req, res) => {
+  const { ip, port, pairingCode } = req.body || {};
+  const result = await adb.pairWifi(ip, port, pairingCode);
+  res.json(result);
+});
+
+app.post('/api/devices/disconnect', async (req, res) => {
+  const { target } = req.body || {};
+  const result = await adb.disconnectWifi(target);
+  res.json(result);
+});
+
+app.post('/api/devices/tcpip', async (req, res) => {
+  const { serial, port = 5555 } = req.body || {};
+  const result = await adb.enableTcpip(serial, port);
+  res.json(result);
+});
+
+app.delete('/api/devices/saved/:id', (req, res) => {
+  const store = readStore();
+  store.savedDevices = (store.savedDevices || []).filter((d) => d.id !== req.params.id);
+  writeStore(store);
+  res.json({ ok: true });
+});
+
+app.get('/api/devices/:serial/screenshot', async (req, res) => {
+  const serial = req.params.serial;
+  if (serial.startsWith('DEMO-')) {
+    const svg = adb.generateDemoScreenSvg(demoState);
+    res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.send(svg);
+  }
+  const snap = await adb.captureScreenshot(serial);
+  if (!snap.ok) {
+    return res.status(502).json({ ok: false, error: snap.error });
+  }
+  res.setHeader('Content-Type', snap.contentType);
+  res.setHeader('Cache-Control', 'no-store');
+  return res.send(snap.buffer);
+});
+
+app.post('/api/devices/:serial/action', async (req, res) => {
+  const serial = req.params.serial;
+  const action = req.body || {};
+  if (serial.startsWith('DEMO-')) {
+    if (action.type === 'tap') {
+      demoState.lastX = Math.round(Number(action.x));
+      demoState.lastY = Math.round(Number(action.y));
+      demoState.lastAction = `模拟点击 (${demoState.lastX}, ${demoState.lastY})`;
+    } else {
+      demoState.lastX = null;
+      demoState.lastY = null;
+      const labelMap = {
+        home: '已返回系统桌面 (KEYCODE_HOME)',
+        back: '已触发返回键 (KEYCODE_BACK)',
+        wakeup: '已点亮屏幕 (KEYCODE_WAKEUP)',
+        launch_wechat: '已拉起微信首页 (LauncherUI)',
+      };
+      demoState.lastAction = labelMap[action.type] || `执行动作: ${action.type}`;
+    }
+    return res.json({ ok: true, message: demoState.lastAction });
+  }
+  const result = await adb.performDeviceAction(serial, action);
+  res.json(result);
+});
+
+// ==================== MODEL CONFIG ====================
+app.get('/api/config/models', (_req, res) => {
+  const store = readStore();
+  res.json(store.modelConfig);
+});
+
+app.put('/api/config/models', (req, res) => {
+  const store = readStore();
+  store.modelConfig = req.body;
+  writeStore(store);
+  res.json({ ok: true, modelConfig: store.modelConfig });
+});
+
+app.get('/api/config/models/env', (_req, res) => {
+  const store = readStore();
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.send(buildEnvLines(store.modelConfig));
+});
+
+app.post('/api/config/models/test', async (req, res) => {
+  const { baseUrl, apiKey, modelName } = req.body || {};
+  if (!baseUrl) {
+    return res.json({ ok: false, message: '请先填写 Base URL' });
+  }
+  if (!apiKey) {
+    return res.json({ ok: false, message: '请先填写 API Key（离线演示模式可留空）' });
+  }
+
+  const endpoint = `${String(baseUrl).replace(/\/+$/, '')}/chat/completions`;
+  const started = Date.now();
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: modelName,
+        messages: [{ role: 'user', content: 'ping' }],
+        max_tokens: 5,
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    const latencyMs = Date.now() - started;
+    if (resp.ok) {
+      return res.json({ ok: true, latencyMs, message: `连通成功 (${latencyMs}ms)` });
+    }
+    const text = await resp.text();
+    return res.json({
+      ok: false,
+      latencyMs,
+      message: `HTTP ${resp.status}: ${text.slice(0, 160)}`,
+    });
+  } catch (err) {
+    return res.json({
+      ok: false,
+      latencyMs: Date.now() - started,
+      message: `连接失败: ${err.message}`,
+    });
+  }
+});
+
+// ==================== SUITES ====================
+app.get('/api/suites', (_req, res) => {
+  const store = readStore();
+  res.json(store.suites || []);
+});
+
+app.post('/api/suites', (req, res) => {
+  const store = readStore();
+  const payload = req.body || {};
+  const newSuite = {
+    id: `suite-${Date.now()}`,
+    name: payload.name || '未命名测试套件',
+    miniAppName: payload.miniAppName || '目标小程序',
+    description: payload.description || '',
+    updatedAt: new Date().toISOString(),
+    steps: Array.isArray(payload.steps) ? payload.steps : [],
+  };
+  store.suites.unshift(newSuite);
+  writeStore(store);
+  res.json(newSuite);
+});
+
+app.put('/api/suites/:id', (req, res) => {
+  const store = readStore();
+  const idx = store.suites.findIndex((s) => s.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Suite not found' });
+  store.suites[idx] = {
+    ...store.suites[idx],
+    ...req.body,
+    id: req.params.id,
+    updatedAt: new Date().toISOString(),
+  };
+  writeStore(store);
+  res.json(store.suites[idx]);
+});
+
+app.delete('/api/suites/:id', (req, res) => {
+  const store = readStore();
+  store.suites = store.suites.filter((s) => s.id !== req.params.id);
+  writeStore(store);
+  res.json({ ok: true });
+});
+
+app.post('/api/suites/:id/yaml', (req, res) => {
+  const store = readStore();
+  const suite = store.suites.find((s) => s.id === req.params.id);
+  if (!suite) return res.status(404).json({ error: 'Suite not found' });
+  const deviceSerial = req.body?.deviceSerial || 'YOUR_DEVICE_ID';
+  const yamlText = buildMidsceneYaml(suite, deviceSerial, !!store.modelConfig?.options?.enableCache);
+  res.json({ yaml: yamlText });
+});
+
+// ==================== TEST RUNNER ====================
+function resolveStepRole(step, modelConfig) {
+  if (step.type === 'runAdbShell') {
+    return { role: 'ADB (0 Token)', model: 'adb-shell' };
+  }
+  if (step.type === 'aiAssert' || step.type === 'aiQuery') {
+    const m = modelConfig.insight?.enabled ? modelConfig.insight.modelName : modelConfig.defaultModel?.modelName;
+    return { role: 'INSIGHT', model: m || 'MiniMax-M3.1-Flash' };
+  }
+  const m = modelConfig.locate?.enabled ? modelConfig.locate.modelName : modelConfig.defaultModel?.modelName;
+  return { role: 'LOCATE', model: m || 'qwen3-vl-plus' };
+}
+
+async function executeDemoRun(run, suite, modelConfig) {
+  const startedMs = Date.now();
+  run.logs.push(`[${nowTime()}] 启动测试任务: ${suite.name}`);
+  run.logs.push(`[${nowTime()}] 目标设备: ${run.deviceName} (${run.deviceSerial}) [演示回放模式]`);
+  run.logs.push(
+    `[${nowTime()}] 模型路由 -> PLANNING: ${run.modelSnapshot.planning} | INSIGHT: ${run.modelSnapshot.insight} | LOCATE: ${run.modelSnapshot.locate}`
+  );
+
+  let totalTokens = 0;
+  let passed = 0;
+  let failed = 0;
+
+  for (let i = 0; i < run.steps.length; i++) {
+    const st = run.steps[i];
+    st.status = 'running';
+    const stepStart = Date.now();
+    run.logs.push(`[${nowTime()}] [Step ${i + 1}/${run.steps.length}] 执行 ${st.type}: ${st.content}`);
+
+    const waitMs = st.type === 'runAdbShell' ? 450 : 900 + Math.floor(Math.random() * 550);
+    await new Promise((r) => setTimeout(r, waitMs));
+
+    const durationMs = Date.now() - stepStart;
+    const tokens = st.type === 'runAdbShell' ? 0 : 1200 + Math.floor(Math.random() * 1100);
+    totalTokens += tokens;
+
+    st.status = 'passed';
+    st.durationMs = durationMs;
+    st.tokens = tokens;
+    if (st.type === 'runAdbShell') {
+      st.message = 'ADB 命令执行返回退出码 0';
+    } else if (st.type === 'aiAssert') {
+      st.message = `${st.modelUsed} 视觉断言通过：界面状态符合预期`;
+    } else if (st.type === 'aiQuery') {
+      st.message = `${st.modelUsed} 提取结构化字段成功`;
+    } else {
+      const rx = 180 + Math.floor(Math.random() * 700);
+      const ry = 320 + Math.floor(Math.random() * 1600);
+      st.message = `${st.modelUsed} 定位坐标 (${rx}, ${ry}) 并完成交互`;
+    }
+    passed++;
+    run.logs.push(`[${nowTime()}] [Step ${i + 1}/${run.steps.length}] PASS (${durationMs}ms, ${tokens} tokens)`);
+  }
+
+  run.status = failed === 0 ? 'passed' : 'failed';
+  run.finishedAt = new Date().toISOString();
+  run.durationMs = Date.now() - startedMs;
+  run.summary = {
+    total: run.steps.length,
+    passed,
+    failed,
+    passRate: run.steps.length ? Math.round((passed / run.steps.length) * 100) : 100,
+    estimatedTokens: totalTokens,
+  };
+  run.logs.push(
+    `[${nowTime()}] 执行结束：${passed}/${run.steps.length} 通过，总耗时 ${(run.durationMs / 1000).toFixed(2)}s，估算消耗 ${totalTokens} tokens`
+  );
+
+  const store = readStore();
+  store.reports.unshift(JSON.parse(JSON.stringify(run)));
+  store.reports = store.reports.slice(0, 50);
+  writeStore(store);
+}
+
+function executeLiveMidsceneRun(run, suite, modelConfig) {
+  const startedMs = Date.now();
+  const yamlText = buildMidsceneYaml(suite, run.deviceSerial, !!modelConfig.options?.enableCache);
+  const tmpFile = path.join(os.tmpdir(), `autoqa-${run.id}.yaml`);
+  fs.writeFileSync(tmpFile, yamlText, 'utf8');
+
+  run.logs.push(`[${nowTime()}] 生成临时 Midscene YAML: ${tmpFile}`);
+  run.logs.push(`[${nowTime()}] 调用 npx @midscene/cli run --file ${tmpFile}`);
+
+  const child = spawn('npx', ['--yes', '@midscene/cli', 'run', '--file', tmpFile], {
+    env: buildEnvObject(modelConfig),
+  });
+
+  run.steps.forEach((s) => {
+    s.status = 'running';
+  });
+
+  child.stdout.on('data', (chunk) => {
+    const lines = chunk.toString().split('\n').filter(Boolean);
+    for (const l of lines) run.logs.push(`[${nowTime()}] ${l}`);
+  });
+
+  child.stderr.on('data', (chunk) => {
+    const lines = chunk.toString().split('\n').filter(Boolean);
+    for (const l of lines) run.logs.push(`[${nowTime()}] [stderr] ${l}`);
+  });
+
+  child.on('close', (code) => {
+    try {
+      fs.unlinkSync(tmpFile);
+    } catch {}
+    const ok = code === 0;
+    run.durationMs = Date.now() - startedMs;
+    run.finishedAt = new Date().toISOString();
+    run.status = ok ? 'passed' : 'failed';
+    const avgMs = Math.round(run.durationMs / Math.max(1, run.steps.length));
+    run.steps.forEach((s) => {
+      s.status = ok ? 'passed' : 'failed';
+      s.durationMs = avgMs;
+      s.message = ok ? 'Midscene CLI 执行通过' : `Midscene CLI 退出码 ${code}，请查看下方日志`;
+    });
+    run.summary = {
+      total: run.steps.length,
+      passed: ok ? run.steps.length : 0,
+      failed: ok ? 0 : run.steps.length,
+      passRate: ok ? 100 : 0,
+      estimatedTokens: run.steps.filter((s) => s.type !== 'runAdbShell').length * 1800,
+    };
+    run.logs.push(`[${nowTime()}] 进程结束，退出码: ${code}`);
+
+    const store = readStore();
+    store.reports.unshift(JSON.parse(JSON.stringify(run)));
+    store.reports = store.reports.slice(0, 50);
+    writeStore(store);
+  });
+}
+
+app.post('/api/runs/start', (req, res) => {
+  const { suiteId, deviceSerial, deviceName, executionMode } = req.body || {};
+  const store = readStore();
+  const suite = store.suites.find((s) => s.id === suiteId);
+  if (!suite) return res.status(404).json({ error: '未找到指定测试套件' });
+
+  const modelConfig = store.modelConfig;
+  const serial = deviceSerial || 'DEMO-ANDROID-001';
+  const mode = serial.startsWith('DEMO-') ? 'demo' : executionMode || 'live';
+
+  const runId = `rep-${Date.now()}`;
+  const run = {
+    id: runId,
+    suiteId: suite.id,
+    suiteName: suite.name,
+    miniAppName: suite.miniAppName,
+    deviceSerial: serial,
+    deviceName: deviceName || serial,
+    executionMode: mode,
+    status: 'running',
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    durationMs: 0,
+    modelSnapshot: {
+      planning: modelConfig.defaultModel?.modelName || '-',
+      insight: modelConfig.insight?.enabled
+        ? modelConfig.insight.modelName
+        : modelConfig.defaultModel?.modelName || '-',
+      locate: modelConfig.locate?.enabled
+        ? modelConfig.locate.modelName
+        : modelConfig.defaultModel?.modelName || '-',
+      cacheEnabled: !!modelConfig.options?.enableCache,
+    },
+    summary: {
+      total: suite.steps.length,
+      passed: 0,
+      failed: 0,
+      passRate: 0,
+      estimatedTokens: 0,
+    },
+    steps: (suite.steps || []).map((st, idx) => {
+      const resolved = resolveStepRole(st, modelConfig);
+      return {
+        id: st.id,
+        index: idx + 1,
+        type: st.type,
+        content: st.content,
+        status: 'pending',
+        durationMs: 0,
+        roleUsed: resolved.role,
+        modelUsed: resolved.model,
+        tokens: 0,
+        message: '',
+      };
+    }),
+    logs: [],
+  };
+
+  activeRuns.set(runId, run);
+  if (mode === 'live') {
+    executeLiveMidsceneRun(run, suite, modelConfig);
+  } else {
+    executeDemoRun(run, suite, modelConfig);
+  }
+
+  res.json(run);
+});
+
+app.get('/api/runs/:id', (req, res) => {
+  const live = activeRuns.get(req.params.id);
+  if (live) return res.json(live);
+  const store = readStore();
+  const saved = (store.reports || []).find((r) => r.id === req.params.id);
+  if (saved) return res.json(saved);
+  return res.status(404).json({ error: 'Run not found' });
+});
+
+// ==================== REPORTS ====================
+app.get('/api/reports', (_req, res) => {
+  const store = readStore();
+  res.json(store.reports || []);
+});
+
+app.get('/api/reports/:id', (req, res) => {
+  const store = readStore();
+  const report = (store.reports || []).find((r) => r.id === req.params.id);
+  if (!report) return res.status(404).json({ error: 'Report not found' });
+  res.json(report);
+});
+
+app.delete('/api/reports/:id', (req, res) => {
+  const store = readStore();
+  store.reports = (store.reports || []).filter((r) => r.id !== req.params.id);
+  writeStore(store);
+  res.json({ ok: true });
+});
+
+app.get('/api/reports/:id/export', (req, res) => {
+  const store = readStore();
+  const report = (store.reports || []).find((r) => r.id === req.params.id);
+  if (!report) return res.status(404).json({ error: 'Report not found' });
+
+  const format = String(req.query.format || 'html').toLowerCase();
+  const safeBase = `report-${report.id}`;
+
+  if (format === 'md' || format === 'markdown') {
+    const md = exportReportMarkdown(report);
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeBase}.md"`);
+    return res.send(md);
+  }
+  if (format === 'json') {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeBase}.json"`);
+    return res.send(JSON.stringify(report, null, 2));
+  }
+  const html = exportReportHtml(report);
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${safeBase}.html"`);
+  return res.send(html);
+});
+
+// ==================== SERVE STATIC FRONTEND ====================
+const DIST_DIR = path.join(__dirname, '..', 'client', 'dist');
+if (fs.existsSync(DIST_DIR)) {
+  app.use(express.static(DIST_DIR));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api/')) return next();
+    res.sendFile(path.join(DIST_DIR, 'index.html'));
+  });
+}
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`[AutoQA Server] running at http://localhost:${PORT}`);
+});

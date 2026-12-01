@@ -1,0 +1,531 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Plus,
+  Play,
+  Trash2,
+  ArrowUp,
+  ArrowDown,
+  Code2,
+  ListChecks,
+  Copy,
+  Check,
+  Save,
+  FileBarChart2,
+  Loader2,
+  CheckCircle2,
+  XCircle,
+} from 'lucide-react';
+import { api } from '../api';
+import type { DeviceItem, StepType, TestReport, TestStep, TestSuite } from '../types';
+
+interface TestStudioPageProps {
+  suites: TestSuite[];
+  devices: DeviceItem[];
+  activeDevice: DeviceItem | null;
+  onSelectDevice: (d: DeviceItem) => void;
+  onSuitesChanged: () => Promise<void>;
+  onRunFinished: (reportId: string) => Promise<void>;
+  onOpenReport: (reportId: string) => void;
+}
+
+const STEP_TYPE_META: Record<StepType, { label: string; hint: string }> = {
+  ai: { label: 'ai · 视觉操作', hint: 'LOCATE' },
+  aiAssert: { label: 'aiAssert · 视觉断言', hint: 'INSIGHT' },
+  aiQuery: { label: 'aiQuery · 数据提取', hint: 'INSIGHT' },
+  runAdbShell: { label: 'runAdbShell · ADB 命令', hint: '0 TOKEN' },
+};
+
+export const TestStudioPage: React.FC<TestStudioPageProps> = ({
+  suites,
+  devices,
+  activeDevice,
+  onSelectDevice,
+  onSuitesChanged,
+  onRunFinished,
+  onOpenReport,
+}) => {
+  const [selectedSuiteId, setSelectedSuiteId] = useState<string>(suites[0]?.id || '');
+  const [draft, setDraft] = useState<TestSuite | null>(suites[0] || null);
+  const [viewMode, setViewMode] = useState<'visual' | 'yaml'>('visual');
+  const [yamlText, setYamlText] = useState('');
+  const [copiedYaml, setCopiedYaml] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const [execMode, setExecMode] = useState<'demo' | 'live'>(
+    activeDevice?.mode === 'demo' ? 'demo' : 'live'
+  );
+  const [currentRun, setCurrentRun] = useState<TestReport | null>(null);
+
+  useEffect(() => {
+    if (!selectedSuiteId && suites.length > 0) {
+      setSelectedSuiteId(suites[0].id);
+      setDraft(suites[0]);
+    } else if (selectedSuiteId) {
+      const found = suites.find((s) => s.id === selectedSuiteId);
+      if (found) setDraft(found);
+    }
+  }, [suites, selectedSuiteId]);
+
+  useEffect(() => {
+    if (activeDevice) {
+      setExecMode(activeDevice.mode === 'demo' ? 'demo' : 'live');
+    }
+  }, [activeDevice]);
+
+  // Poll active run while running
+  useEffect(() => {
+    if (!currentRun || currentRun.status !== 'running') return;
+    const timer = setInterval(async () => {
+      try {
+        const updated = await api.getRun(currentRun.id);
+        setCurrentRun(updated);
+        if (updated.status !== 'running') {
+          clearInterval(timer);
+          await onRunFinished(updated.id);
+        }
+      } catch {
+        clearInterval(timer);
+      }
+    }, 650);
+    return () => clearInterval(timer);
+  }, [currentRun, onRunFinished]);
+
+  const refreshYaml = async (suiteId: string) => {
+    const res = await api.getSuiteYaml(suiteId, activeDevice?.serial || 'YOUR_DEVICE_ID');
+    setYamlText(res.yaml);
+  };
+
+  const handleSaveSuite = async () => {
+    if (!draft) return;
+    setSaving(true);
+    try {
+      await api.updateSuite(draft.id, draft);
+      await onSuitesChanged();
+      if (viewMode === 'yaml') await refreshYaml(draft.id);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCreateSuite = async () => {
+    const created = await api.createSuite({
+      name: `新建小程序用例 ${suites.length + 1}`,
+      miniAppName: '目标小程序',
+      description: '自定义视觉自动化测试流程',
+      steps: [
+        {
+          id: `st-${Date.now()}`,
+          type: 'ai',
+          content: '打开微信并进入目标小程序首页',
+          note: '',
+        },
+      ],
+    });
+    await onSuitesChanged();
+    setSelectedSuiteId(created.id);
+    setDraft(created);
+  };
+
+  const handleDeleteSuite = async (id: string) => {
+    await api.deleteSuite(id);
+    await onSuitesChanged();
+    const rest = suites.filter((s) => s.id !== id);
+    setSelectedSuiteId(rest[0]?.id || '');
+    setDraft(rest[0] || null);
+  };
+
+  const addStep = () => {
+    if (!draft) return;
+    const next: TestStep = {
+      id: `st-${Date.now()}`,
+      type: 'ai',
+      content: '',
+      note: '',
+    };
+    setDraft({ ...draft, steps: [...draft.steps, next] });
+  };
+
+  const updateStep = (idx: number, patch: Partial<TestStep>) => {
+    if (!draft) return;
+    const steps = draft.steps.map((s, i) => (i === idx ? { ...s, ...patch } : s));
+    setDraft({ ...draft, steps });
+  };
+
+  const moveStep = (idx: number, dir: -1 | 1) => {
+    if (!draft) return;
+    const target = idx + dir;
+    if (target < 0 || target >= draft.steps.length) return;
+    const steps = [...draft.steps];
+    const [item] = steps.splice(idx, 1);
+    steps.splice(target, 0, item);
+    setDraft({ ...draft, steps });
+  };
+
+  const removeStep = (idx: number) => {
+    if (!draft) return;
+    setDraft({ ...draft, steps: draft.steps.filter((_, i) => i !== idx) });
+  };
+
+  const handleSwitchView = async (mode: 'visual' | 'yaml') => {
+    setViewMode(mode);
+    if (mode === 'yaml' && draft) {
+      await api.updateSuite(draft.id, draft);
+      await refreshYaml(draft.id);
+    }
+  };
+
+  const handleStartRun = async () => {
+    if (!draft) return;
+    await api.updateSuite(draft.id, draft);
+    await onSuitesChanged();
+    const run = await api.startRun({
+      suiteId: draft.id,
+      deviceSerial: activeDevice?.serial || 'DEMO-ANDROID-001',
+      deviceName: activeDevice?.name || '虚拟演示机',
+      executionMode: execMode,
+    });
+    setCurrentRun(run);
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-zinc-200">
+        <div>
+          <div className="text-[11px] font-mono uppercase tracking-widest text-zinc-400">
+            STUDIO // TEST ORCHESTRATION & RUNNER
+          </div>
+          <h1 className="text-2xl font-semibold tracking-tight text-zinc-950 mt-1">
+            用例编排与实时执行台
+          </h1>
+          <p className="text-sm text-zinc-500 mt-1">
+            用自然语言编写小程序测试流程，实时生成标准 Midscene YAML 并在真机或演示设备上运行。
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={activeDevice?.serial || ''}
+            onChange={(e) => {
+              const d = devices.find((x) => x.serial === e.target.value);
+              if (d) onSelectDevice(d);
+            }}
+            className="px-3 py-2 text-xs font-mono border border-zinc-300 rounded-md bg-white focus:outline-none focus:border-zinc-950"
+          >
+            {devices.map((d) => (
+              <option key={d.id} value={d.serial}>
+                {d.name} ({d.online ? '在线' : '离线'})
+              </option>
+            ))}
+          </select>
+
+          <button
+            onClick={handleStartRun}
+            disabled={!draft || currentRun?.status === 'running'}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
+          >
+            {currentRun?.status === 'running' ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Play className="w-3.5 h-3.5" />
+            )}
+            {currentRun?.status === 'running' ? '正在执行...' : '运行当前套件'}
+          </button>
+        </div>
+      </div>
+
+      {/* 3-Column Studio */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {/* Left: Suites List */}
+        <div className="lg:col-span-3 bg-white border border-zinc-200 rounded-lg p-4 flex flex-col">
+          <div className="flex items-center justify-between mb-3">
+            <span className="text-xs font-semibold text-zinc-950">测试套件</span>
+            <button
+              onClick={handleCreateSuite}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-zinc-300 text-[11px] font-medium text-zinc-700 hover:border-zinc-950"
+            >
+              <Plus className="w-3 h-3" />
+              新建
+            </button>
+          </div>
+
+          <div className="space-y-2 flex-1">
+            {suites.map((s) => {
+              const active = s.id === selectedSuiteId;
+              return (
+                <div
+                  key={s.id}
+                  onClick={() => {
+                    setSelectedSuiteId(s.id);
+                    setDraft(s);
+                    setViewMode('visual');
+                  }}
+                  className={`p-3 rounded-md border cursor-pointer transition-colors ${
+                    active
+                      ? 'border-zinc-950 bg-zinc-950 text-white'
+                      : 'border-zinc-200 hover:border-zinc-400 bg-white'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="text-xs font-medium leading-snug">{s.name}</div>
+                    {suites.length > 1 && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteSuite(s.id);
+                        }}
+                        className={`p-0.5 rounded ${
+                          active ? 'text-zinc-400 hover:text-white' : 'text-zinc-400 hover:text-zinc-900'
+                        }`}
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                  <div
+                    className={`mt-1.5 text-[10px] font-mono flex items-center justify-between ${
+                      active ? 'text-zinc-400' : 'text-zinc-500'
+                    }`}
+                  >
+                    <span className="truncate">{s.miniAppName}</span>
+                    <span>{s.steps.length} STEPS</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Center: Visual Step Editor / YAML View */}
+        <div className="lg:col-span-5 bg-white border border-zinc-200 rounded-lg p-4 flex flex-col">
+          {draft ? (
+            <>
+              <div className="flex items-center justify-between gap-2 pb-3 border-b border-zinc-100">
+                <div className="inline-flex rounded-md border border-zinc-200 p-0.5 bg-zinc-50">
+                  <button
+                    onClick={() => handleSwitchView('visual')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium ${
+                      viewMode === 'visual' ? 'bg-white text-zinc-950 shadow-sm' : 'text-zinc-500'
+                    }`}
+                  >
+                    <ListChecks className="w-3.5 h-3.5" />
+                    可视化步骤
+                  </button>
+                  <button
+                    onClick={() => handleSwitchView('yaml')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium ${
+                      viewMode === 'yaml' ? 'bg-white text-zinc-950 shadow-sm' : 'text-zinc-500'
+                    }`}
+                  >
+                    <Code2 className="w-3.5 h-3.5" />
+                    Midscene YAML
+                  </button>
+                </div>
+
+                <button
+                  onClick={handleSaveSuite}
+                  disabled={saving}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-zinc-300 text-xs font-medium text-zinc-800 hover:border-zinc-950"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {saving ? '保存中' : '保存'}
+                </button>
+              </div>
+
+              {viewMode === 'visual' ? (
+                <div className="mt-3 space-y-4">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[10px] font-mono uppercase text-zinc-400 mb-1">
+                        套件名称
+                      </label>
+                      <input
+                        value={draft.name}
+                        onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                        className="w-full px-2.5 py-1.5 text-xs border border-zinc-300 rounded focus:outline-none focus:border-zinc-950"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-mono uppercase text-zinc-400 mb-1">
+                        目标小程序
+                      </label>
+                      <input
+                        value={draft.miniAppName}
+                        onChange={(e) => setDraft({ ...draft, miniAppName: e.target.value })}
+                        className="w-full px-2.5 py-1.5 text-xs border border-zinc-300 rounded focus:outline-none focus:border-zinc-950"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5 max-h-[520px] overflow-y-auto pr-1">
+                    {draft.steps.map((st, idx) => (
+                      <div key={st.id} className="p-3 rounded-md border border-zinc-200 bg-zinc-50/50 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="w-5 h-5 rounded bg-zinc-900 text-white text-[10px] font-mono flex items-center justify-center">
+                              {idx + 1}
+                            </span>
+                            <select
+                              value={st.type}
+                              onChange={(e) => updateStep(idx, { type: e.target.value as StepType })}
+                              className="text-xs font-mono border border-zinc-300 rounded px-2 py-1 bg-white focus:outline-none focus:border-zinc-950"
+                            >
+                              {Object.entries(STEP_TYPE_META).map(([k, m]) => (
+                                <option key={k} value={k}>
+                                  {m.label}
+                                </option>
+                              ))}
+                            </select>
+                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-200/70 text-zinc-600">
+                              {STEP_TYPE_META[st.type].hint}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center gap-1">
+                            <button
+                              onClick={() => moveStep(idx, -1)}
+                              className="p-1 text-zinc-400 hover:text-zinc-900"
+                              title="上移"
+                            >
+                              <ArrowUp className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              onClick={() => moveStep(idx, 1)}
+                              className="p-1 text-zinc-400 hover:text-zinc-900"
+                              title="下移"
+                            >
+                              <ArrowDown className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              onClick={() => removeStep(idx)}
+                              className="p-1 text-zinc-400 hover:text-zinc-900"
+                              title="删除步骤"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <textarea
+                          rows={2}
+                          value={st.content}
+                          onChange={(e) => updateStep(idx, { content: e.target.value })}
+                          placeholder="输入自然语言操作指令或 ADB 命令..."
+                          className="w-full px-2.5 py-1.5 text-xs border border-zinc-300 rounded bg-white focus:outline-none focus:border-zinc-950 resize-none"
+                        />
+                      </div>
+                    ))}
+                  </div>
+
+                  <button
+                    onClick={addStep}
+                    className="w-full py-2 rounded-md border border-dashed border-zinc-300 text-xs font-medium text-zinc-600 hover:border-zinc-950 hover:text-zinc-950 flex items-center justify-center gap-1.5"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    添加测试步骤
+                  </button>
+                </div>
+              ) : (
+                <div className="mt-3 flex-1 flex flex-col">
+                  <div className="flex justify-end mb-2">
+                    <button
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(yamlText);
+                        setCopiedYaml(true);
+                        setTimeout(() => setCopiedYaml(false), 1800);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-zinc-300 text-[11px] text-zinc-700 hover:border-zinc-950"
+                    >
+                      {copiedYaml ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {copiedYaml ? '已复制 YAML' : '复制 YAML'}
+                    </button>
+                  </div>
+                  <pre className="flex-1 bg-zinc-950 text-zinc-200 p-4 rounded-md text-xs font-mono overflow-auto leading-relaxed">
+                    {yamlText}
+                  </pre>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="text-xs text-zinc-400 py-10 text-center">请选择或新建一个测试套件</div>
+          )}
+        </div>
+
+        {/* Right: Live Runner Console */}
+        <div className="lg:col-span-4 bg-white border border-zinc-200 rounded-lg p-4 flex flex-col">
+          <div className="flex items-center justify-between pb-3 border-b border-zinc-100">
+            <div>
+              <div className="text-xs font-semibold text-zinc-950">实时执行监视器</div>
+              <div className="text-[11px] font-mono text-zinc-400 mt-0.5">
+                MODE: {execMode === 'demo' ? 'DEMO SIMULATION' : 'LIVE MIDSCENE CLI'}
+              </div>
+            </div>
+            {currentRun && currentRun.status !== 'running' && (
+              <button
+                onClick={() => onOpenReport(currentRun.id)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-zinc-950 text-white text-[11px] font-medium hover:bg-zinc-800"
+              >
+                <FileBarChart2 className="w-3 h-3" />
+                导出报告
+              </button>
+            )}
+          </div>
+
+          {!currentRun ? (
+            <div className="flex-1 flex flex-col items-center justify-center text-center py-12 px-4">
+              <div className="w-10 h-10 rounded-full border border-zinc-200 bg-zinc-50 flex items-center justify-center mb-3">
+                <Play className="w-4 h-4 text-zinc-500" />
+              </div>
+              <div className="text-xs font-medium text-zinc-700">等待启动测试任务</div>
+              <div className="text-[11px] text-zinc-400 mt-1">
+                点击右上角「运行当前套件」，此处将实时展示每一步的模型分配、耗时与执行日志。
+              </div>
+            </div>
+          ) : (
+            <div className="mt-3 flex-1 flex flex-col space-y-3 min-h-0">
+              {/* Step progress */}
+              <div className="space-y-1.5 max-h-[260px] overflow-y-auto pr-1">
+                {currentRun.steps.map((st) => (
+                  <div
+                    key={st.id}
+                    className="p-2.5 rounded border border-zinc-200 bg-zinc-50/70 flex items-start justify-between gap-2"
+                  >
+                    <div className="flex items-start gap-2 min-w-0">
+                      {st.status === 'running' ? (
+                        <Loader2 className="w-3.5 h-3.5 text-zinc-900 animate-spin mt-0.5 shrink-0" />
+                      ) : st.status === 'passed' ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-zinc-950 mt-0.5 shrink-0" />
+                      ) : st.status === 'failed' ? (
+                        <XCircle className="w-3.5 h-3.5 text-zinc-950 mt-0.5 shrink-0" />
+                      ) : (
+                        <span className="w-3.5 h-3.5 rounded-full border border-zinc-300 mt-0.5 shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="text-xs text-zinc-900 truncate">
+                          #{st.index} {st.content}
+                        </div>
+                        <div className="text-[10px] font-mono text-zinc-500 mt-0.5">
+                          {st.roleUsed} · {st.modelUsed}
+                          {st.durationMs > 0 ? ` · ${(st.durationMs / 1000).toFixed(2)}s` : ''}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Terminal Logs */}
+              <div className="flex-1 bg-zinc-950 text-zinc-200 rounded-md p-3 font-mono text-[11px] overflow-y-auto max-h-[260px] leading-relaxed">
+                {currentRun.logs.map((line, i) => (
+                  <div key={i} className="break-all">
+                    {line}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

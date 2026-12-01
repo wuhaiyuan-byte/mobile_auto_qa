@@ -1,0 +1,18 @@
+{
+  "name": "miniapp-auto-qa",
+  "version": "1.0.0",
+  "description": "MiniApp Visual Automation QA Platform (ADB + Midscene Dual-Model Studio)",
+  "main": "server/index.js",
+  "scripts": {
+    "dev:server": "node server/index.js",
+    "dev:client": "npm --prefix client run dev",
+    "build": "npm --prefix client run build",
+    "start": "node server/index.js",
+    "install:all": "npm install && npm --prefix client install"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "js-yaml": "^4.1.0"
+  }
+}
