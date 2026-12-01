@@ -290,6 +290,20 @@ function generateDemoScreenSvg(state = {}) {
 </svg>`;
 }
 
+async function getScreenSize(serial) {
+  if (String(serial).startsWith('DEMO-')) {
+    return { ok: true, width: 1080, height: 2400 };
+  }
+  const res = await runAdb(['-s', String(serial), 'shell', 'wm', 'size'], { timeout: 5000 });
+  if (!res.ok) return { ok: false, width: 1080, height: 2400 };
+  // Prefer Override size if present, else Physical size
+  const overrideMatch = res.stdout.match(/Override size:\s*(\d+)x(\d+)/i);
+  const physicalMatch = res.stdout.match(/Physical size:\s*(\d+)x(\d+)/i);
+  const m = overrideMatch || physicalMatch;
+  if (!m) return { ok: false, width: 1080, height: 2400 };
+  return { ok: true, width: Number(m[1]), height: Number(m[2]) };
+}
+
 module.exports = {
   ADB_BIN,
   checkAdbInstalled,
@@ -300,5 +314,6 @@ module.exports = {
   enableTcpip,
   captureScreenshot,
   performDeviceAction,
+  getScreenSize,
   generateDemoScreenSvg,
 };

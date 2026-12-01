@@ -1,4 +1,11 @@
-import type { DeviceItem, ModelConfig, SystemStatus, TestReport, TestSuite } from './types';
+import type {
+  DeviceDisplaySettings,
+  DeviceItem,
+  ModelConfig,
+  SystemStatus,
+  TestReport,
+  TestSuite,
+} from './types';
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -50,6 +57,24 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(action),
     }),
+
+  getDeviceSettings: (serial: string) =>
+    request<DeviceDisplaySettings>(`/api/devices/${encodeURIComponent(serial)}/settings`),
+
+  saveDeviceSettings: (serial: string, settings: DeviceDisplaySettings) =>
+    request<{ ok: boolean; settings: DeviceDisplaySettings }>(
+      `/api/devices/${encodeURIComponent(serial)}/settings`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(settings),
+      }
+    ),
+
+  detectDeviceResolution: (serial: string) =>
+    request<{ ok: boolean; settings: DeviceDisplaySettings }>(
+      `/api/devices/${encodeURIComponent(serial)}/detect-resolution`,
+      { method: 'POST' }
+    ),
 
   getModelConfig: () => request<ModelConfig>('/api/config/models'),
 

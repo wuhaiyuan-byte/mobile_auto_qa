@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Usb,
   Wifi,
@@ -13,9 +13,14 @@ import {
   Link2,
   Unlink,
   Smartphone,
+  SlidersHorizontal,
+  Radio,
+  Camera,
+  Scan,
+  Save,
 } from 'lucide-react';
 import { api } from '../api';
-import type { DeviceItem } from '../types';
+import type { DeviceDisplaySettings, DeviceItem } from '../types';
 
 interface DevicesPageProps {
   devices: DeviceItem[];
@@ -26,6 +31,13 @@ interface DevicesPageProps {
   onRefresh: () => Promise<void>;
 }
 
+const STREAM_WIDTH_PRESETS = [
+  { label: '360p 极速', value: 360 },
+  { label: '480p 均衡', value: 480 },
+  { label: '640p 高清', value: 640 },
+  { label: '720p 超清', value: 720 },
+];
+
 export const DevicesPage: React.FC<DevicesPageProps> = ({
   devices,
   adbInstalled,
@@ -35,11 +47,11 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   onRefresh,
 }) => {
   const [connectTab, setConnectTab] = useState<'wifi' | 'pair' | 'usb'>('wifi');
-  const [wifiIp, setWifiIp] = useState('192.168.1.100');
+  const [wifiIp, setWifiIp] = useState('192.168.3.100');
   const [wifiPort, setWifiPort] = useState('5555');
   const [wifiName, setWifiName] = useState('');
 
-  const [pairIp, setPairIp] = useState('192.168.1.100');
+  const [pairIp, setPairIp] = useState('192.168.3.100');
   const [pairPort, setPairPort] = useState('');
   const [pairCode, setPairCode] = useState('');
 
@@ -47,6 +59,69 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [screenNonce, setScreenNonce] = useState(Date.now());
   const [lastTapInfo, setLastTapInfo] = useState<string>('');
+
+  // Per-device display & resolution settings
+  const [settings, setSettings] = useState<DeviceDisplaySettings>({
+    screenWidth: 1080,
+    screenHeight: 2400,
+    streamWidth: 480,
+    streamFps: 24,
+    streamBitrate: 3000000,
+    streamMode: 'mjpeg',
+  });
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [detectingRes, setDetectingRes] = useState(false);
+  const [settingsSavedHint, setSettingsSavedHint] = useState(false);
+  const [showSettingsPanel, setShowSettingsPanel] = useState(true);
+
+  // Drag-to-swipe tracking on preview image
+  const dragStartRef = useRef<{ x: number; y: number; clientX: number; clientY: number } | null>(null);
+
+  useEffect(() => {
+    if (!activeDevice) return;
+    let cancelled = false;
+    api
+      .getDeviceSettings(activeDevice.serial)
+      .then((res) => {
+        if (!cancelled) {
+          setSettings(res);
+          setScreenNonce(Date.now());
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDevice?.serial]);
+
+  const handleSaveSettings = async (override?: DeviceDisplaySettings) => {
+    if (!activeDevice) return;
+    const toSave = override || settings;
+    setSavingSettings(true);
+    try {
+      const res = await api.saveDeviceSettings(activeDevice.serial, toSave);
+      setSettings(res.settings);
+      setScreenNonce(Date.now());
+      setSettingsSavedHint(true);
+      setTimeout(() => setSettingsSavedHint(false), 1800);
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleDetectResolution = async () => {
+    if (!activeDevice) return;
+    setDetectingRes(true);
+    try {
+      const res = await api.detectDeviceResolution(activeDevice.serial);
+      setSettings(res.settings);
+      setLastTapInfo(
+        `已自动探测设备物理分辨率：${res.settings.screenWidth} × ${res.settings.screenHeight}`
+      );
+    } finally {
+      setDetectingRes(false);
+    }
+  };
 
   const handleWifiConnect = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -117,25 +192,73 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
     await onRefresh();
   };
 
-  const handleScreenClick = async (e: React.MouseEvent<HTMLImageElement>) => {
-    if (!activeDevice) return;
+  const mapPointerToDevice = (e: React.MouseEvent<HTMLImageElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const rx = (e.clientX - rect.left) / rect.width;
-    const ry = (e.clientY - rect.top) / rect.height;
-    const x = Math.round(rx * 1080);
-    const y = Math.round(ry * 2400);
-    setLastTapInfo(`下发点击 (${x}, ${y})...`);
-    const res = await api.deviceAction(activeDevice.serial, { type: 'tap', x, y });
-    setLastTapInfo(res.message);
-    setScreenNonce(Date.now());
+    const rx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ry = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    return {
+      x: Math.round(rx * settings.screenWidth),
+      y: Math.round(ry * settings.screenHeight),
+    };
+  };
+
+  const handlePointerDown = (e: React.MouseEvent<HTMLImageElement>) => {
+    if (!activeDevice) return;
+    const pt = mapPointerToDevice(e);
+    dragStartRef.current = { x: pt.x, y: pt.y, clientX: e.clientX, clientY: e.clientY };
+  };
+
+  const handlePointerUp = async (e: React.MouseEvent<HTMLImageElement>) => {
+    if (!activeDevice || !dragStartRef.current) return;
+    const start = dragStartRef.current;
+    dragStartRef.current = null;
+    const end = mapPointerToDevice(e);
+    const dist = Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY);
+
+    if (dist > 14) {
+      setLastTapInfo(`滑动 (${start.x}, ${start.y}) → (${end.x}, ${end.y})...`);
+      const res = await api.deviceAction(activeDevice.serial, {
+        type: 'swipe',
+        x1: start.x,
+        y1: start.y,
+        x2: end.x,
+        y2: end.y,
+        duration: 280,
+      });
+      setLastTapInfo(res.message);
+    } else {
+      setLastTapInfo(`点击 (${end.x}, ${end.y}) [${settings.screenWidth}×${settings.screenHeight}]`);
+      const res = await api.deviceAction(activeDevice.serial, {
+        type: 'tap',
+        x: end.x,
+        y: end.y,
+      });
+      setLastTapInfo(res.message);
+    }
+
+    if (activeDevice.mode === 'demo' || settings.streamMode === 'snapshot') {
+      setScreenNonce(Date.now());
+    }
   };
 
   const handleQuickAction = async (type: string) => {
     if (!activeDevice) return;
     const res = await api.deviceAction(activeDevice.serial, { type });
     setLastTapInfo(res.message);
-    setScreenNonce(Date.now());
+    if (activeDevice.mode === 'demo' || settings.streamMode === 'snapshot') {
+      setScreenNonce(Date.now());
+    }
   };
+
+  const isLiveMjpeg = Boolean(
+    activeDevice && activeDevice.mode !== 'demo' && activeDevice.online && settings.streamMode === 'mjpeg'
+  );
+
+  const previewSrc = activeDevice
+    ? isLiveMjpeg
+      ? `/api/devices/${encodeURIComponent(activeDevice.serial)}/stream?w=${settings.streamWidth}&fps=${settings.streamFps}&bitrate=${settings.streamBitrate}&t=${screenNonce}`
+      : `/api/devices/${encodeURIComponent(activeDevice.serial)}/screenshot?t=${screenNonce}`
+    : '';
 
   return (
     <div className="space-y-6">
@@ -143,13 +266,13 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
       <div className="flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-zinc-200">
         <div>
           <div className="text-[11px] font-mono uppercase tracking-widest text-zinc-400">
-            DEVICES // USB & WI-FI ADB
+            DEVICES // USB & WI-FI ADB · LIVE H.264 STREAM
           </div>
           <h1 className="text-2xl font-semibold tracking-tight text-zinc-950 mt-1">
             设备连通中心
           </h1>
           <p className="text-sm text-zinc-500 mt-1">
-            管理 USB 直连真机、ESXi/局域网 Wi-Fi 无线调试设备，并支持实时截屏预览与触控调试。
+            管理 USB 直连真机与局域网 Wi-Fi 无线设备，支持每台设备独立配置分辨率/帧率及 15–30 FPS 实时投屏触控。
           </p>
         </div>
         <button
@@ -176,8 +299,8 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
             </div>
             <div className="text-xs text-zinc-500 mt-0.5">
               {adbInstalled
-                ? '支持直连 USB 手机与局域网 Wi-Fi 无线调试。'
-                : '安装命令：macOS 运行 brew install android-platform-tools ｜ Ubuntu/Debian 运行 sudo apt install adb（未安装时可使用下方虚拟演示机体验完整功能）'}
+                ? '已启用 H.264 → FFmpeg → MJPEG 实时流通道，每台设备可独立配置物理分辨率与投屏帧率。'
+                : '安装命令：macOS 运行 brew install android-platform-tools ｜ Ubuntu/Debian 运行 sudo apt install adb'}
             </div>
           </div>
         </div>
@@ -224,11 +347,11 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
               {connectTab === 'wifi' && (
                 <form onSubmit={handleWifiConnect} className="space-y-4">
                   <div className="text-xs text-zinc-500">
-                    适用于 ESXi 虚拟机 / 局域网 Linux 主机免 USB 线连接真机。首次需用 USB 执行一次{' '}
+                    适用于 ESXi 虚拟机 / 局域网 Linux 主机免 USB 线连接真机。首次固定端口需执行{' '}
                     <code className="font-mono bg-zinc-100 px-1.5 py-0.5 rounded text-zinc-800">
                       adb tcpip 5555
                     </code>
-                    。
+                    ，或直接填入「无线调试」主界面显示的 IP 与连接端口。
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div>
@@ -239,7 +362,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                         type="text"
                         value={wifiIp}
                         onChange={(e) => setWifiIp(e.target.value)}
-                        placeholder="192.168.1.100"
+                        placeholder="192.168.3.100"
                         className="w-full px-3 py-2 text-sm font-mono border border-zinc-300 rounded-md focus:outline-none focus:border-zinc-950"
                         required
                       />
@@ -265,7 +388,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                         type="text"
                         value={wifiName}
                         onChange={(e) => setWifiName(e.target.value)}
-                        placeholder="如：红米测试机"
+                        placeholder="如：iQOO Z9"
                         className="w-full px-3 py-2 text-sm border border-zinc-300 rounded-md focus:outline-none focus:border-zinc-950"
                       />
                     </div>
@@ -333,10 +456,10 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
 
               {connectTab === 'usb' && (
                 <div className="space-y-2.5 text-xs text-zinc-600 leading-relaxed">
-                  <p>1. 手机「设置 → 关于手机」连续点击版本号 7 次开启开发者模式。</p>
-                  <p>2. 进入「开发者选项」，开启 <strong>USB 调试</strong>（小米/OPPO/vivo 请同时开启 <strong>USB 调试（安全设置）</strong> 或禁止权限监控）。</p>
+                  <p>1. 手机「设置 → 关于手机 → 版本信息」连续点击软件版本号 7 次开启开发者模式。</p>
+                  <p>2. 进入「开发者选项」，开启 <strong>USB 调试</strong> 与 <strong>USB 模拟点击 / 禁止权限监控</strong>。</p>
                   <p>3. 使用数据线连接宿主机，在手机弹窗勾选「一律允许」后点击右上角 <strong>重新扫描设备</strong>。</p>
-                  <p>4. 识别到 USB 设备后，可点击设备卡片上的 <strong>「转为无线 5555」</strong>，随后即可拔线走局域网 Wi-Fi 运行。</p>
+                  <p>4. 识别到 USB 设备后，可点击设备卡片上的 <strong>「转无线 5555」</strong>，随后拔线走局域网 Wi-Fi 运行。</p>
                 </div>
               )}
 
@@ -389,25 +512,20 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                             </span>
                             <span
                               className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
-                                d.online
-                                  ? 'bg-zinc-900 text-white'
-                                  : 'bg-zinc-200 text-zinc-600'
+                                d.online ? 'bg-zinc-900 text-white' : 'bg-zinc-200 text-zinc-600'
                               }`}
                             >
                               {d.online ? 'ONLINE' : d.state.toUpperCase()}
                             </span>
                           </div>
-                          <div className="text-xs font-mono text-zinc-500 mt-1">{d.serial}</div>
+                          <div className="text-xs font-mono text-zinc-500 mt-1 break-all">{d.serial}</div>
                           {d.note && <div className="text-xs text-zinc-400 mt-1">{d.note}</div>}
                         </div>
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
                         <button
-                          onClick={() => {
-                            onSelectDevice(d);
-                            setScreenNonce(Date.now());
-                          }}
+                          onClick={() => onSelectDevice(d)}
                           className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium transition-colors ${
                             selected
                               ? 'bg-zinc-950 text-white'
@@ -456,38 +574,214 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
           </div>
         </div>
 
-        {/* Right: Live Screen Preview & Remote Control */}
-        <div className="lg:col-span-5 bg-white border border-zinc-200 rounded-lg p-5 flex flex-col">
-          <div className="flex items-center justify-between mb-3">
+        {/* Right: Live Screen Preview + Per-Device Resolution Settings */}
+        <div className="lg:col-span-5 bg-white border border-zinc-200 rounded-lg p-5 flex flex-col space-y-4">
+          <div className="flex items-center justify-between gap-2">
             <div>
-              <h2 className="text-sm font-semibold text-zinc-950">实时画面与触控调试</h2>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-zinc-950">实时画面与触控调试</h2>
+                {isLiveMjpeg && (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-zinc-950 text-white text-[10px] font-mono">
+                    <Radio className="w-2.5 h-2.5 animate-pulse" />
+                    LIVE {settings.streamFps} FPS
+                  </span>
+                )}
+              </div>
               <p className="text-[11px] text-zinc-500 mt-0.5">
-                直接点击下方手机预览图，可向设备下发真实坐标点击
+                支持直接点击与拖拽滑动，坐标按该机物理分辨率 ({settings.screenWidth}×{settings.screenHeight}) 映射
               </p>
             </div>
-            <button
-              onClick={() => setScreenNonce(Date.now())}
-              className="p-2 rounded border border-zinc-200 text-zinc-600 hover:text-zinc-950 hover:border-zinc-950"
-              title="刷新截屏"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-            </button>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                onClick={() => setShowSettingsPanel((v) => !v)}
+                className={`p-2 rounded border transition-colors ${
+                  showSettingsPanel
+                    ? 'border-zinc-950 bg-zinc-950 text-white'
+                    : 'border-zinc-200 text-zinc-600 hover:border-zinc-950'
+                }`}
+                title="每台设备独立分辨率与帧率设置"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={() => setScreenNonce(Date.now())}
+                className="p-2 rounded border border-zinc-200 text-zinc-600 hover:text-zinc-950 hover:border-zinc-950"
+                title="重新连接画面流 / 刷新截屏"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
+
+          {/* Per-device Resolution & Stream Settings Panel */}
+          {activeDevice && showSettingsPanel && (
+            <div className="p-3.5 rounded-lg border border-zinc-200 bg-zinc-50 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-600 font-semibold">
+                  单机分辨率与流配置 · {activeDevice.name}
+                </span>
+                {activeDevice.mode !== 'demo' && (
+                  <div className="inline-flex rounded border border-zinc-300 bg-white p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => handleSaveSettings({ ...settings, streamMode: 'mjpeg' })}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono ${
+                        settings.streamMode === 'mjpeg'
+                          ? 'bg-zinc-950 text-white'
+                          : 'text-zinc-500 hover:text-zinc-900'
+                      }`}
+                    >
+                      <Radio className="w-2.5 h-2.5" />
+                      实时流
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSaveSettings({ ...settings, streamMode: 'snapshot' })}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono ${
+                        settings.streamMode === 'snapshot'
+                          ? 'bg-zinc-950 text-white'
+                          : 'text-zinc-500 hover:text-zinc-900'
+                      }`}
+                    >
+                      <Camera className="w-2.5 h-2.5" />
+                      截屏
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Physical screen resolution */}
+              <div className="grid grid-cols-12 gap-2 items-end">
+                <div className="col-span-4">
+                  <label className="block text-[10px] font-mono text-zinc-500 mb-1">物理宽 (px)</label>
+                  <input
+                    type="number"
+                    value={settings.screenWidth}
+                    onChange={(e) => setSettings({ ...settings, screenWidth: Number(e.target.value) })}
+                    className="w-full px-2 py-1.5 text-xs font-mono border border-zinc-300 rounded bg-white focus:outline-none focus:border-zinc-950"
+                  />
+                </div>
+                <div className="col-span-4">
+                  <label className="block text-[10px] font-mono text-zinc-500 mb-1">物理高 (px)</label>
+                  <input
+                    type="number"
+                    value={settings.screenHeight}
+                    onChange={(e) => setSettings({ ...settings, screenHeight: Number(e.target.value) })}
+                    className="w-full px-2 py-1.5 text-xs font-mono border border-zinc-300 rounded bg-white focus:outline-none focus:border-zinc-950"
+                  />
+                </div>
+                <div className="col-span-4">
+                  <button
+                    type="button"
+                    disabled={detectingRes}
+                    onClick={handleDetectResolution}
+                    className="w-full inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded border border-zinc-300 bg-white text-[11px] font-medium text-zinc-700 hover:border-zinc-950 disabled:opacity-50"
+                  >
+                    <Scan className="w-3 h-3" />
+                    {detectingRes ? '读取中' : '自动探测'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Stream resolution presets + FPS + Bitrate */}
+              {activeDevice.mode !== 'demo' && (
+                <>
+                  <div>
+                    <label className="block text-[10px] font-mono text-zinc-500 mb-1">
+                      投屏输出宽度（清晰度）
+                    </label>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {STREAM_WIDTH_PRESETS.map((p) => (
+                        <button
+                          key={p.value}
+                          type="button"
+                          onClick={() => setSettings({ ...settings, streamWidth: p.value })}
+                          className={`py-1 rounded text-[11px] font-mono border transition-colors ${
+                            settings.streamWidth === p.value
+                              ? 'border-zinc-950 bg-zinc-950 text-white'
+                              : 'border-zinc-300 bg-white text-zinc-700 hover:border-zinc-900'
+                          }`}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="block text-[10px] font-mono text-zinc-500 mb-1">自定义宽度</label>
+                      <input
+                        type="number"
+                        value={settings.streamWidth}
+                        onChange={(e) => setSettings({ ...settings, streamWidth: Number(e.target.value) })}
+                        className="w-full px-2 py-1.5 text-xs font-mono border border-zinc-300 rounded bg-white focus:outline-none focus:border-zinc-950"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-mono text-zinc-500 mb-1">目标帧率</label>
+                      <select
+                        value={settings.streamFps}
+                        onChange={(e) => setSettings({ ...settings, streamFps: Number(e.target.value) })}
+                        className="w-full px-2 py-1.5 text-xs font-mono border border-zinc-300 rounded bg-white focus:outline-none focus:border-zinc-950"
+                      >
+                        <option value={15}>15 FPS</option>
+                        <option value={20}>20 FPS</option>
+                        <option value={24}>24 FPS</option>
+                        <option value={30}>30 FPS</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-mono text-zinc-500 mb-1">视频码率</label>
+                      <select
+                        value={settings.streamBitrate}
+                        onChange={(e) => setSettings({ ...settings, streamBitrate: Number(e.target.value) })}
+                        className="w-full px-2 py-1.5 text-xs font-mono border border-zinc-300 rounded bg-white focus:outline-none focus:border-zinc-950"
+                      >
+                        <option value={1500000}>1.5 Mbps</option>
+                        <option value={3000000}>3.0 Mbps</option>
+                        <option value={5000000}>5.0 Mbps</option>
+                      </select>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              <div className="flex items-center justify-between pt-1">
+                <span className="text-[10px] font-mono text-zinc-400">
+                  仅作用于当前设备，已独立持久化
+                </span>
+                <button
+                  type="button"
+                  disabled={savingSettings}
+                  onClick={() => handleSaveSettings()}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-zinc-950 text-white text-[11px] font-medium hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  {settingsSavedHint ? <Check className="w-3 h-3" /> : <Save className="w-3 h-3" />}
+                  {settingsSavedHint ? '已应用' : savingSettings ? '保存中' : '保存并应用'}
+                </button>
+              </div>
+            </div>
+          )}
 
           {activeDevice ? (
             <>
               <div className="flex-1 flex items-center justify-center bg-zinc-100 rounded-lg border border-zinc-200 p-4">
-                <div className="w-[240px] rounded-[22px] border-[5px] border-zinc-900 bg-white overflow-hidden shadow-sm">
+                <div className="w-[260px] rounded-[24px] border-[5px] border-zinc-900 bg-zinc-950 overflow-hidden shadow-sm">
                   <img
-                    src={`/api/devices/${encodeURIComponent(activeDevice.serial)}/screenshot?t=${screenNonce}`}
-                    alt="Device screen"
-                    onClick={handleScreenClick}
-                    className="w-full h-auto block cursor-crosshair select-none"
+                    key={`${activeDevice.serial}-${settings.streamMode}-${settings.streamWidth}-${settings.streamFps}-${screenNonce}`}
+                    src={previewSrc}
+                    alt="Device live screen"
+                    draggable={false}
+                    onMouseDown={handlePointerDown}
+                    onMouseUp={handlePointerUp}
+                    className="w-full h-auto block cursor-crosshair select-none min-h-[420px] object-contain"
                   />
                 </div>
               </div>
 
-              <div className="mt-4 grid grid-cols-4 gap-2">
+              <div className="grid grid-cols-4 gap-2">
                 <button
                   onClick={() => handleQuickAction('launch_wechat')}
                   className="flex flex-col items-center gap-1 py-2 px-1 rounded border border-zinc-200 text-[11px] text-zinc-700 hover:border-zinc-950 hover:text-zinc-950"
@@ -519,7 +813,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
               </div>
 
               {lastTapInfo && (
-                <div className="mt-3 px-3 py-2 rounded bg-zinc-50 border border-zinc-200 text-[11px] font-mono text-zinc-600 truncate">
+                <div className="px-3 py-2 rounded bg-zinc-50 border border-zinc-200 text-[11px] font-mono text-zinc-600 truncate">
                   {lastTapInfo}
                 </div>
               )}

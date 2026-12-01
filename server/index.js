@@ -231,6 +231,158 @@ app.delete('/api/devices/saved/:id', (req, res) => {
   res.json({ ok: true });
 });
 
+async function getOrInitDeviceSettings(serial) {
+  const store = readStore();
+  if (!store.deviceSettings) store.deviceSettings = {};
+  if (store.deviceSettings[serial]) {
+    return store.deviceSettings[serial];
+  }
+  const detected = await adb.getScreenSize(serial);
+  const defaults = {
+    screenWidth: detected.width || 1080,
+    screenHeight: detected.height || 2400,
+    streamWidth: 480,
+    streamFps: 24,
+    streamBitrate: 3000000,
+    streamMode: serial.startsWith('DEMO-') ? 'snapshot' : 'mjpeg',
+  };
+  store.deviceSettings[serial] = defaults;
+  writeStore(store);
+  return defaults;
+}
+
+app.get('/api/devices/:serial/settings', async (req, res) => {
+  const settings = await getOrInitDeviceSettings(req.params.serial);
+  res.json(settings);
+});
+
+app.put('/api/devices/:serial/settings', async (req, res) => {
+  const serial = req.params.serial;
+  const current = await getOrInitDeviceSettings(serial);
+  const body = req.body || {};
+  const next = {
+    screenWidth: Math.max(240, Math.min(4096, Number(body.screenWidth) || current.screenWidth)),
+    screenHeight: Math.max(320, Math.min(8192, Number(body.screenHeight) || current.screenHeight)),
+    streamWidth: Math.max(240, Math.min(1440, Number(body.streamWidth) || current.streamWidth)),
+    streamFps: Math.max(5, Math.min(60, Number(body.streamFps) || current.streamFps)),
+    streamBitrate: Math.max(500000, Math.min(12000000, Number(body.streamBitrate) || current.streamBitrate)),
+    streamMode: body.streamMode === 'snapshot' ? 'snapshot' : 'mjpeg',
+  };
+  const store = readStore();
+  if (!store.deviceSettings) store.deviceSettings = {};
+  store.deviceSettings[serial] = next;
+  writeStore(store);
+  res.json({ ok: true, settings: next });
+});
+
+app.post('/api/devices/:serial/detect-resolution', async (req, res) => {
+  const serial = req.params.serial;
+  const detected = await adb.getScreenSize(serial);
+  const current = await getOrInitDeviceSettings(serial);
+  const next = {
+    ...current,
+    screenWidth: detected.width,
+    screenHeight: detected.height,
+  };
+  const store = readStore();
+  if (!store.deviceSettings) store.deviceSettings = {};
+  store.deviceSettings[serial] = next;
+  writeStore(store);
+  res.json({ ok: detected.ok, settings: next });
+});
+
+app.get('/api/devices/:serial/stream', async (req, res) => {
+  const serial = req.params.serial;
+  if (serial.startsWith('DEMO-')) {
+    return res.status(400).json({ error: 'Demo device uses snapshot mode' });
+  }
+
+  const settings = await getOrInitDeviceSettings(serial);
+  const streamWidth = Math.max(240, Math.min(1440, Number(req.query.w) || settings.streamWidth || 480));
+  const streamFps = Math.max(5, Math.min(60, Number(req.query.fps) || settings.streamFps || 24));
+  const bitrate = Math.max(500000, Math.min(12000000, Number(req.query.bitrate) || settings.streamBitrate || 3000000));
+
+  res.writeHead(200, {
+    'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
+    'Cache-Control': 'no-cache, no-store, must-revalidate',
+    Pragma: 'no-cache',
+    Connection: 'keep-alive',
+  });
+
+  let closed = false;
+  let adbProc = null;
+  let ffProc = null;
+
+  const cleanup = () => {
+    closed = true;
+    if (adbProc && !adbProc.killed) {
+      try { adbProc.kill('SIGKILL'); } catch {}
+    }
+    if (ffProc && !ffProc.killed) {
+      try { ffProc.kill('SIGKILL'); } catch {}
+    }
+  };
+
+  req.on('close', cleanup);
+  req.on('error', cleanup);
+
+  const startPipeline = () => {
+    if (closed) return;
+    adbProc = spawn(adb.ADB_BIN, [
+      '-s',
+      serial,
+      'exec-out',
+      `screenrecord --output-format=h264 --bit-rate ${bitrate} --time-limit 180 -`,
+    ]);
+
+    ffProc = spawn('ffmpeg', [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-fflags',
+      'nobuffer',
+      '-flags',
+      'low_delay',
+      '-f',
+      'h264',
+      '-i',
+      'pipe:0',
+      '-vf',
+      `scale=${streamWidth}:-2,fps=${streamFps}`,
+      '-f',
+      'mpjpeg',
+      '-q:v',
+      '5',
+      '-boundary_tag',
+      'frame',
+      'pipe:1',
+    ]);
+
+    adbProc.stdout.pipe(ffProc.stdin);
+
+    ffProc.stdout.on('data', (chunk) => {
+      if (!closed) {
+        try {
+          res.write(chunk);
+        } catch {
+          cleanup();
+        }
+      }
+    });
+
+    ffProc.on('close', () => {
+      if (!closed) {
+        setTimeout(startPipeline, 300);
+      }
+    });
+
+    adbProc.on('error', () => cleanup());
+    ffProc.on('error', () => cleanup());
+  };
+
+  startPipeline();
+});
+
 app.get('/api/devices/:serial/screenshot', async (req, res) => {
   const serial = req.params.serial;
   if (serial.startsWith('DEMO-')) {

@@ -26,6 +26,15 @@ export interface DeviceItem {
   isEphemeral?: boolean;
 }
 
+export interface DeviceDisplaySettings {
+  screenWidth: number;
+  screenHeight: number;
+  streamWidth: number;
+  streamFps: number;
+  streamBitrate: number;
+  streamMode: 'mjpeg' | 'snapshot';
+}
+
 export interface ModelSlot {
   enabled?: boolean;
   baseUrl: string;
