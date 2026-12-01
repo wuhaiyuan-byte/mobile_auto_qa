@@ -50,13 +50,22 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   onRefresh,
 }) => {
   const [connectTab, setConnectTab] = useState<'wifi' | 'pair' | 'usb'>('wifi');
-  const [wifiIp, setWifiIp] = useState('192.168.3.100');
-  const [wifiPort, setWifiPort] = useState('5555');
+  const firstReal = devices.find((d) => d.mode !== 'demo' && d.ip);
+  const [wifiIp, setWifiIp] = useState(firstReal?.ip || '192.168.3.78');
+  const [wifiPort, setWifiPort] = useState(String(firstReal?.port || 5555));
   const [wifiName, setWifiName] = useState('');
 
-  const [pairIp, setPairIp] = useState('192.168.3.100');
+  const [pairIp, setPairIp] = useState(firstReal?.ip || '192.168.3.78');
   const [pairPort, setPairPort] = useState('');
   const [pairCode, setPairCode] = useState('');
+
+  useEffect(() => {
+    const real = devices.find((d) => d.mode !== 'demo' && d.ip);
+    if (real?.ip) {
+      setWifiIp((prev) => (prev === '192.168.3.78' || !prev ? real.ip! : prev));
+      setPairIp((prev) => (prev === '192.168.3.78' || !prev ? real.ip! : prev));
+    }
+  }, [devices]);
 
   const [busy, setBusy] = useState(false);
   const [reconnectingId, setReconnectingId] = useState<string | null>(null);

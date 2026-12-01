@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Save,
   Zap,
@@ -113,6 +113,26 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ config, onSave }) => {
   const [pinging, setPinging] = useState<Record<string, boolean>>({});
   const [envPreview, setEnvPreview] = useState<string>('');
   const [copiedEnv, setCopiedEnv] = useState(false);
+  const isFirstRender = useRef(true);
+
+  // Auto-save edits to server data/store.json (600ms debounce) so configs are NEVER lost on refresh or update
+  useEffect(() => {
+    if (isFirstRender.current) {
+      isFirstRender.current = false;
+      return;
+    }
+    const timer = setTimeout(async () => {
+      setSaving(true);
+      try {
+        await onSave(draft);
+        setSavedNotice(true);
+        setTimeout(() => setSavedNotice(false), 1500);
+      } finally {
+        setSaving(false);
+      }
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [draft]);
 
   const applyPreset = (presetId: string) => {
     const found = PRESETS.find((p) => p.id === presetId);

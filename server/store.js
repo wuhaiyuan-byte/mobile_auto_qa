@@ -289,7 +289,9 @@ function readStore() {
 
 function writeStore(data) {
   ensureStore();
-  fs.writeFileSync(STORE_PATH, JSON.stringify(data, null, 2), 'utf8');
+  const tmpPath = `${STORE_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpPath, STORE_PATH);
 }
 
 module.exports = { readStore, writeStore };

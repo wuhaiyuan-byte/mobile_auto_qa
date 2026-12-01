@@ -370,17 +370,43 @@ app.delete('/api/devices/saved/:id', (req, res) => {
   res.json({ ok: true });
 });
 
+function findReusableDeviceSettings(store, serial) {
+  const map = store.deviceSettings || {};
+  if (map[serial]) return map[serial];
+  // Match by same physical device (mdnsInstance or IP) when Wi-Fi debugging port changes
+  const ip = String(serial).includes(':') ? String(serial).split(':')[0] : '';
+  const saved = (store.savedDevices || []).find(
+    (d) => d.serial === serial || (ip && d.ip === ip)
+  );
+  if (saved?.mdnsInstance) {
+    for (const [k, v] of Object.entries(map)) {
+      if (k.startsWith(saved.mdnsInstance)) return { ...v };
+    }
+  }
+  if (ip) {
+    for (const [k, v] of Object.entries(map)) {
+      if (k.startsWith(`${ip}:`)) return { ...v };
+    }
+  }
+  return null;
+}
+
 async function getOrInitDeviceSettings(serial) {
   const store = readStore();
   if (!store.deviceSettings) store.deviceSettings = {};
-  if (store.deviceSettings[serial]) {
-    const s = store.deviceSettings[serial];
-    if (!s.density) {
-      const detected = await adb.getScreenSize(serial);
-      s.density = detected.density || 480;
+  const existing = findReusableDeviceSettings(store, serial);
+  if (existing) {
+    if (!store.deviceSettings[serial]) {
+      store.deviceSettings[serial] = existing;
       writeStore(store);
     }
-    return s;
+    if (!existing.density) {
+      const detected = await adb.getScreenSize(serial);
+      existing.density = detected.density || 480;
+      store.deviceSettings[serial] = existing;
+      writeStore(store);
+    }
+    return existing;
   }
   const detected = await adb.getScreenSize(serial);
   const defaults = {
@@ -389,7 +415,7 @@ async function getOrInitDeviceSettings(serial) {
     density: detected.density || 480,
     streamWidth: 480,
     streamFps: 30,
-    streamBitrate: 3000000,
+    streamBitrate: 1500000,
     streamMode: serial.startsWith('DEMO-') ? 'snapshot' : 'mjpeg',
   };
   store.deviceSettings[serial] = defaults;

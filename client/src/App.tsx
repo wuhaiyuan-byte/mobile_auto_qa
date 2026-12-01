@@ -26,12 +26,24 @@ export default function App() {
     setAdbVersion(res.adbVersion);
     setDevices(res.devices);
     setActiveDevice((prev) => {
+      const remembered = localStorage.getItem('autoqa_active_device');
       if (prev) {
-        const still = res.devices.find((d) => d.serial === prev.serial);
+        const still = res.devices.find((d) => d.serial === prev.serial || (prev.ip && d.ip === prev.ip));
         if (still) return still;
       }
-      return res.devices.find((d) => d.online) || res.devices[0] || null;
+      if (remembered) {
+        const found = res.devices.find((d) => d.serial === remembered || d.id === remembered);
+        if (found) return found;
+      }
+      return res.devices.find((d) => d.online && d.mode !== 'demo') || res.devices.find((d) => d.online) || res.devices[0] || null;
     });
+  }, []);
+
+  const handleSelectDevice = useCallback((d: DeviceItem) => {
+    setActiveDevice(d);
+    try {
+      localStorage.setItem('autoqa_active_device', d.serial);
+    } catch {}
   }, []);
 
   const loadSuites = useCallback(async () => {
@@ -86,7 +98,7 @@ export default function App() {
             adbInstalled={adbInstalled}
             adbVersion={adbVersion}
             activeDevice={activeDevice}
-            onSelectDevice={setActiveDevice}
+            onSelectDevice={handleSelectDevice}
             onRefresh={loadDevices}
           />
         )}
@@ -100,7 +112,7 @@ export default function App() {
             suites={suites}
             devices={devices}
             activeDevice={activeDevice}
-            onSelectDevice={setActiveDevice}
+            onSelectDevice={handleSelectDevice}
             onSuitesChanged={loadSuites}
             onRunFinished={async (reportId) => {
               await loadReports();
