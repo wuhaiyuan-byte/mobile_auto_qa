@@ -290,24 +290,69 @@ function generateDemoScreenSvg(state = {}) {
 </svg>`;
 }
 
+async function listMdnsServices() {
+  const res = await runAdb(['mdns', 'services'], { timeout: 5000 });
+  if (!res.ok) return { ok: false, services: [] };
+  const lines = res.stdout.split('\n').slice(1);
+  const services = [];
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    const parts = line.split(/\s+/);
+    if (parts.length >= 3) {
+      const instance = parts[0];
+      const serviceType = parts[1];
+      const endpoint = parts[2];
+      const [ip, portStr] = endpoint.split(':');
+      services.push({
+        instance,
+        serviceType,
+        endpoint,
+        ip,
+        port: Number(portStr) || 0,
+        isConnectable: serviceType.includes('_adb-tls-connect'),
+      });
+    }
+  }
+  return { ok: true, services };
+}
+
 async function getScreenSize(serial) {
   if (String(serial).startsWith('DEMO-')) {
-    return { ok: true, width: 1080, height: 2400 };
+    return { ok: true, width: 1080, height: 2400, density: 480 };
   }
-  const res = await runAdb(['-s', String(serial), 'shell', 'wm', 'size'], { timeout: 5000 });
-  if (!res.ok) return { ok: false, width: 1080, height: 2400 };
-  // Prefer Override size if present, else Physical size
-  const overrideMatch = res.stdout.match(/Override size:\s*(\d+)x(\d+)/i);
-  const physicalMatch = res.stdout.match(/Physical size:\s*(\d+)x(\d+)/i);
-  const m = overrideMatch || physicalMatch;
-  if (!m) return { ok: false, width: 1080, height: 2400 };
-  return { ok: true, width: Number(m[1]), height: Number(m[2]) };
+  const [sizeRes, densityRes] = await Promise.all([
+    runAdb(['-s', String(serial), 'shell', 'wm', 'size'], { timeout: 5000 }),
+    runAdb(['-s', String(serial), 'shell', 'wm', 'density'], { timeout: 5000 }),
+  ]);
+  let width = 1080;
+  let height = 2400;
+  let ok = false;
+  if (sizeRes.ok) {
+    const overrideMatch = sizeRes.stdout.match(/Override size:\s*(\d+)x(\d+)/i);
+    const physicalMatch = sizeRes.stdout.match(/Physical size:\s*(\d+)x(\d+)/i);
+    const m = overrideMatch || physicalMatch;
+    if (m) {
+      width = Number(m[1]);
+      height = Number(m[2]);
+      ok = true;
+    }
+  }
+  let density = 480;
+  if (densityRes.ok) {
+    const ovD = densityRes.stdout.match(/Override density:\s*(\d+)/i);
+    const phD = densityRes.stdout.match(/Physical density:\s*(\d+)/i);
+    const dm = ovD || phD;
+    if (dm) density = Number(dm[1]);
+  }
+  return { ok, width, height, density };
 }
 
 module.exports = {
   ADB_BIN,
   checkAdbInstalled,
   listLiveDevices,
+  listMdnsServices,
   connectWifi,
   pairWifi,
   disconnectWifi,

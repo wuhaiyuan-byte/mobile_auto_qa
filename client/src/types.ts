@@ -29,6 +29,7 @@ export interface DeviceItem {
 export interface DeviceDisplaySettings {
   screenWidth: number;
   screenHeight: number;
+  density: number;
   streamWidth: number;
   streamFps: number;
   streamBitrate: number;

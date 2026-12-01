@@ -43,6 +43,11 @@ export const api = {
       body: JSON.stringify({ target }),
     }),
 
+  reconnectTrusted: () =>
+    request<{ ok: boolean; message: string }>('/api/devices/reconnect-trusted', {
+      method: 'POST',
+    }),
+
   enableTcpip: (serial: string, port = 5555) =>
     request<{ ok: boolean; message: string }>('/api/devices/tcpip', {
       method: 'POST',

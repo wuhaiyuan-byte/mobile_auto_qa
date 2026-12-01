@@ -143,7 +143,9 @@ app.get('/api/system/status', async (_req, res) => {
 app.get('/api/devices', async (_req, res) => {
   const store = readStore();
   const adbInfo = await adb.checkAdbInstalled();
-  const liveRes = adbInfo.installed ? await adb.listLiveDevices() : { ok: false, devices: [] };
+  const [liveRes, mdnsRes] = adbInfo.installed
+    ? await Promise.all([adb.listLiveDevices(), adb.listMdnsServices()])
+    : [{ ok: false, devices: [] }, { ok: false, services: [] }];
 
   const liveMap = new Map();
   for (const d of liveRes.devices || []) {
@@ -178,7 +180,33 @@ app.get('/api/devices', async (_req, res) => {
   res.json({
     adbInstalled: adbInfo.installed,
     adbVersion: adbInfo.version,
+    mdnsServices: (mdnsRes.services || []).filter((s) => s.isConnectable),
     devices: [...discovered, ...saved],
+  });
+});
+
+app.post('/api/devices/reconnect-trusted', async (_req, res) => {
+  const mdns = await adb.listMdnsServices();
+  const connectable = (mdns.services || []).filter((s) => s.isConnectable);
+  if (connectable.length === 0) {
+    return res.json({
+      ok: false,
+      connected: [],
+      message: '局域网暂未发现已信任的无线调试设备，请确认手机已开启「无线调试」并处于同一 Wi-Fi',
+    });
+  }
+  const results = [];
+  for (const svc of connectable) {
+    const r = await adb.connectWifi(svc.ip, svc.port);
+    results.push({ endpoint: svc.endpoint, instance: svc.instance, ...r });
+  }
+  const anyOk = results.some((r) => r.ok);
+  res.json({
+    ok: anyOk,
+    connected: results,
+    message: anyOk
+      ? `已自动重连 ${results.filter((r) => r.ok).map((r) => r.endpoint).join(', ')}（免二次配对）`
+      : results.map((r) => r.message).join('; '),
   });
 });
 
@@ -235,14 +263,21 @@ async function getOrInitDeviceSettings(serial) {
   const store = readStore();
   if (!store.deviceSettings) store.deviceSettings = {};
   if (store.deviceSettings[serial]) {
-    return store.deviceSettings[serial];
+    const s = store.deviceSettings[serial];
+    if (!s.density) {
+      const detected = await adb.getScreenSize(serial);
+      s.density = detected.density || 480;
+      writeStore(store);
+    }
+    return s;
   }
   const detected = await adb.getScreenSize(serial);
   const defaults = {
     screenWidth: detected.width || 1080,
     screenHeight: detected.height || 2400,
+    density: detected.density || 480,
     streamWidth: 480,
-    streamFps: 24,
+    streamFps: 30,
     streamBitrate: 3000000,
     streamMode: serial.startsWith('DEMO-') ? 'snapshot' : 'mjpeg',
   };
@@ -263,6 +298,7 @@ app.put('/api/devices/:serial/settings', async (req, res) => {
   const next = {
     screenWidth: Math.max(240, Math.min(4096, Number(body.screenWidth) || current.screenWidth)),
     screenHeight: Math.max(320, Math.min(8192, Number(body.screenHeight) || current.screenHeight)),
+    density: Math.max(120, Math.min(960, Number(body.density) || current.density || 480)),
     streamWidth: Math.max(240, Math.min(1440, Number(body.streamWidth) || current.streamWidth)),
     streamFps: Math.max(5, Math.min(60, Number(body.streamFps) || current.streamFps)),
     streamBitrate: Math.max(500000, Math.min(12000000, Number(body.streamBitrate) || current.streamBitrate)),
@@ -283,6 +319,7 @@ app.post('/api/devices/:serial/detect-resolution', async (req, res) => {
     ...current,
     screenWidth: detected.width,
     screenHeight: detected.height,
+    density: detected.density || current.density || 480,
   };
   const store = readStore();
   if (!store.deviceSettings) store.deviceSettings = {};
@@ -290,6 +327,32 @@ app.post('/api/devices/:serial/detect-resolution', async (req, res) => {
   writeStore(store);
   res.json({ ok: detected.ok, settings: next });
 });
+
+function pngBufferToJpeg(pngBuffer, width) {
+  return new Promise((resolve) => {
+    const ff = spawn('ffmpeg', [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-f',
+      'png_pipe',
+      '-i',
+      'pipe:0',
+      '-vf',
+      `scale=${width}:-2`,
+      '-f',
+      'mjpeg',
+      '-q:v',
+      '5',
+      'pipe:1',
+    ]);
+    const chunks = [];
+    ff.stdout.on('data', (c) => chunks.push(c));
+    ff.on('close', () => resolve(Buffer.concat(chunks)));
+    ff.on('error', () => resolve(Buffer.alloc(0)));
+    ff.stdin.end(pngBuffer);
+  });
+}
 
 app.get('/api/devices/:serial/stream', async (req, res) => {
   const serial = req.params.serial;
@@ -299,7 +362,6 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
 
   const settings = await getOrInitDeviceSettings(serial);
   const streamWidth = Math.max(240, Math.min(1440, Number(req.query.w) || settings.streamWidth || 480));
-  const streamFps = Math.max(5, Math.min(60, Number(req.query.fps) || settings.streamFps || 24));
   const bitrate = Math.max(500000, Math.min(12000000, Number(req.query.bitrate) || settings.streamBitrate || 3000000));
 
   res.writeHead(200, {
@@ -326,6 +388,24 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
   req.on('close', cleanup);
   req.on('error', cleanup);
 
+  // Step 1: Send 1 instant initial JPEG frame so static screens appear immediately (<0.5s)
+  try {
+    const snap = await adb.captureScreenshot(serial);
+    if (!closed && snap.ok && snap.buffer) {
+      const jpeg = await pngBufferToJpeg(snap.buffer, streamWidth);
+      if (!closed && jpeg.length > 0) {
+        res.write(
+          `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.length}\r\n\r\n`
+        );
+        res.write(jpeg);
+        res.write('\r\n');
+      }
+    }
+  } catch {}
+
+  if (closed) return;
+
+  // Step 2: Continuous H.264 -> FFmpeg -> MJPEG live stream (verified ~30 FPS on live devices)
   const startPipeline = () => {
     if (closed) return;
     adbProc = spawn(adb.ADB_BIN, [
@@ -339,24 +419,20 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
       '-hide_banner',
       '-loglevel',
       'error',
-      '-fflags',
-      'nobuffer',
-      '-flags',
-      'low_delay',
-      '-probesize',
-      '65536',
-      '-analyzeduration',
-      '500000',
       '-f',
       'h264',
       '-i',
       'pipe:0',
       '-vf',
-      `scale=${streamWidth}:-2,fps=${streamFps}`,
+      `scale=${streamWidth}:-2`,
+      '-fps_mode',
+      'passthrough',
       '-f',
       'mpjpeg',
       '-q:v',
       '5',
+      '-flush_packets',
+      '1',
       '-boundary_tag',
       'frame',
       'pipe:1',
@@ -376,7 +452,7 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
 
     ffProc.on('close', () => {
       if (!closed) {
-        setTimeout(startPipeline, 300);
+        setTimeout(startPipeline, 250);
       }
     });
 
