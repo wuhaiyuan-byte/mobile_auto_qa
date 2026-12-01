@@ -52,13 +52,15 @@ export interface ModelConfig {
   locate: ModelSlot;
   options: {
     enableCache: boolean;
+    deepThink?: boolean;
+    replanningCycleLimit?: number;
     debugAiProfile: boolean;
     httpsProxy: string;
     stepDelayMs: number;
   };
 }
 
-export type StepType = 'ai' | 'aiAssert' | 'aiQuery' | 'runAdbShell';
+export type StepType = 'ai' | 'aiAssert' | 'aiQuery' | 'aiWaitFor' | 'sleep' | 'runAdbShell';
 
 export interface TestStep {
   id: string;
@@ -72,6 +74,7 @@ export interface TestSuite {
   name: string;
   miniAppName: string;
   description: string;
+  aiActionContext?: string;
   updatedAt: string;
   steps: TestStep[];
 }

@@ -428,6 +428,23 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ config, onSave }) => {
           <label className="flex items-start gap-3 cursor-pointer">
             <input
               type="checkbox"
+              checked={draft.options.deepThink !== false}
+              onChange={(e) =>
+                setDraft((p) => ({ ...p, options: { ...p.options, deepThink: e.target.checked } }))
+              }
+              className="mt-0.5 accent-zinc-950 w-4 h-4"
+            />
+            <div>
+              <div className="text-xs font-medium text-zinc-900">启用深度规划思考 (deepThink · 推荐开启)</div>
+              <div className="text-[11px] text-zinc-500">
+                对齐官方 Playground 规划精度，遇到意外弹窗或遮罩时更擅长自我纠错与绕过。
+              </div>
+            </div>
+          </label>
+
+          <label className="flex items-start gap-3 cursor-pointer">
+            <input
+              type="checkbox"
               checked={draft.options.enableCache}
               onChange={(e) =>
                 setDraft((p) => ({ ...p, options: { ...p.options, enableCache: e.target.checked } }))
@@ -435,9 +452,9 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ config, onSave }) => {
               className="mt-0.5 accent-zinc-950 w-4 h-4"
             />
             <div>
-              <div className="text-xs font-medium text-zinc-900">启用 Midscene 定位缓存 (Cache)</div>
+              <div className="text-xs font-medium text-zinc-900">启用 Midscene 定位缓存 (默认关闭)</div>
               <div className="text-[11px] text-zinc-500">
-                同一套回归用例重复执行时复用历史元素坐标，节省 70%+ Token 消耗。
+                小程序弹窗/动态页面多时建议关闭以保证最高精度；仅固定静态页面回归时按需开启。
               </div>
             </div>
           </label>

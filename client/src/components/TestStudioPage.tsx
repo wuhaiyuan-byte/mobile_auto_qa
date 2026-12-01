@@ -36,11 +36,16 @@ interface TestStudioPageProps {
 }
 
 const STEP_TYPE_META: Record<StepType, { label: string; hint: string }> = {
-  ai: { label: 'ai · 视觉操作', hint: 'LOCATE' },
+  ai: { label: 'ai · 视觉操作', hint: 'LOCATE + DEEPTHINK' },
   aiAssert: { label: 'aiAssert · 视觉断言', hint: 'INSIGHT' },
   aiQuery: { label: 'aiQuery · 数据提取', hint: 'INSIGHT' },
+  aiWaitFor: { label: 'aiWaitFor · 等待界面', hint: 'WAIT' },
+  sleep: { label: 'sleep · 固定等待(ms)', hint: '0 TOKEN' },
   runAdbShell: { label: 'runAdbShell · ADB 命令', hint: '0 TOKEN' },
 };
+
+const DEFAULT_POPUP_CONTEXT =
+  '测试微信小程序过程中，如果出现广告弹窗、新人礼包、领券遮罩、隐私协议、定位或通知授权弹窗，请先点击关闭（× / 暂不 / 取消 / 以后再说 / 允许）处理弹窗，再继续执行原定步骤。';
 
 export const TestStudioPage: React.FC<TestStudioPageProps> = ({
   suites,
@@ -376,6 +381,23 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                         className="w-full px-2.5 py-1.5 text-xs border border-zinc-300 rounded focus:outline-none focus:border-zinc-950"
                       />
                     </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-mono uppercase text-zinc-400 mb-1">
+                      全局弹窗与异常自处理规则 (Midscene aiActionContext)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={
+                        typeof draft.aiActionContext === 'string'
+                          ? draft.aiActionContext
+                          : DEFAULT_POPUP_CONTEXT
+                      }
+                      onChange={(e) => setDraft({ ...draft, aiActionContext: e.target.value })}
+                      placeholder="留空则不注入额外上下文；推荐保留默认的弹窗自动关闭规则..."
+                      className="w-full px-2.5 py-1.5 text-[11px] border border-zinc-300 rounded bg-zinc-50 focus:bg-white focus:outline-none focus:border-zinc-950 resize-none"
+                    />
                   </div>
 
                   <div className="space-y-2.5 max-h-[520px] overflow-y-auto pr-1">

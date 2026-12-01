@@ -40,7 +40,9 @@ const DEFAULT_STORE = {
       family: 'qwen3-vl',
     },
     options: {
-      enableCache: true,
+      enableCache: false,
+      deepThink: true,
+      replanningCycleLimit: 30,
       debugAiProfile: true,
       httpsProxy: '',
       stepDelayMs: 800,

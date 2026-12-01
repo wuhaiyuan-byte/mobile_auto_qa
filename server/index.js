@@ -153,19 +153,40 @@ function buildEnvObject(modelConfig) {
   return env;
 }
 
-function buildMidsceneYaml(suite, deviceSerial, enableCache) {
+const DEFAULT_AI_ACTION_CONTEXT =
+  '测试微信小程序过程中，如果出现广告弹窗、新人礼包、领券遮罩、隐私协议、定位或通知授权弹窗，请先点击关闭（× / 暂不 / 取消 / 以后再说 / 允许）处理弹窗，再继续执行原定步骤。';
+
+function buildMidsceneYaml(suite, deviceSerial, modelConfig) {
+  const opts = modelConfig?.options || {};
+  const enableCache = !!opts.enableCache;
+  const deepThink = opts.deepThink !== false;
+  const replanningCycleLimit = Math.max(10, Math.min(60, Number(opts.replanningCycleLimit) || 30));
+
   const flow = (suite.steps || []).map((st) => {
     if (st.type === 'runAdbShell') return { runAdbShell: st.content };
+    if (st.type === 'sleep') return { sleep: Math.max(100, Number(st.content) || 2000) };
+    if (st.type === 'aiWaitFor') return { aiWaitFor: st.content, timeout: 15000 };
     if (st.type === 'aiAssert') return { aiAssert: st.content };
     if (st.type === 'aiQuery') return { aiQuery: st.content };
-    return { ai: st.content };
+    return deepThink ? { ai: st.content, deepThink: true } : { ai: st.content };
   });
+
+  const actionContext =
+    typeof suite.aiActionContext === 'string'
+      ? suite.aiActionContext.trim()
+      : DEFAULT_AI_ACTION_CONTEXT;
+
+  const agentBlock = {
+    replanningCycleLimit,
+    ...(actionContext ? { aiActionContext: actionContext } : {}),
+    ...(enableCache ? { cache: { id: suite.id || 'default-suite', strategy: 'read-write' } } : {}),
+  };
 
   const doc = {
     android: {
       deviceId: deviceSerial || 'YOUR_DEVICE_ID',
     },
-    ...(enableCache ? { cache: { id: suite.id || 'default-suite' } } : {}),
+    agent: agentBlock,
     tasks: [
       {
         name: suite.name || '小程序自动化测试',
@@ -909,7 +930,7 @@ app.post('/api/suites/:id/yaml', (req, res) => {
   const suite = store.suites.find((s) => s.id === req.params.id);
   if (!suite) return res.status(404).json({ error: 'Suite not found' });
   const deviceSerial = req.body?.deviceSerial || 'YOUR_DEVICE_ID';
-  const yamlText = buildMidsceneYaml(suite, deviceSerial, !!store.modelConfig?.options?.enableCache);
+  const yamlText = buildMidsceneYaml(suite, deviceSerial, store.modelConfig);
   res.json({ yaml: yamlText });
 });
 
@@ -1049,7 +1070,7 @@ function findMidsceneReportFilename(logs, startedMs) {
 
 function executeLiveMidsceneRun(run, suite, modelConfig) {
   const startedMs = Date.now();
-  const yamlText = buildMidsceneYaml(suite, run.deviceSerial, !!modelConfig.options?.enableCache);
+  const yamlText = buildMidsceneYaml(suite, run.deviceSerial, modelConfig);
   const tmpFile = path.join(os.tmpdir(), `autoqa-${run.id}.yaml`);
   fs.writeFileSync(tmpFile, yamlText, 'utf8');
 
