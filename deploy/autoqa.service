@@ -1,0 +1,21 @@
+[Unit]
+Description=AutoQA Studio - MiniApp Visual Automation QA Platform
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 请将 User 和 WorkingDirectory 替换为新服务器上的实际用户名与项目路径
+User=opencode
+WorkingDirectory=/opt/miniapp-auto-qa
+Environment=PORT=3080
+Environment=NODE_ENV=production
+Environment=PATH=/opt/miniapp-auto-qa/.runtime/node22/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/miniapp-auto-qa/.runtime/node22/bin/node /opt/miniapp-auto-qa/server/index.js
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
