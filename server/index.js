@@ -9,15 +9,33 @@ const { readStore, writeStore } = require('./store');
 const adb = require('./adb');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
 
+// Global stability guards: never let EPIPE or unexpected async rejections crash the server
+process.on('uncaughtException', (err) => {
+  console.error('[AutoQA UncaughtException]', err && err.stack ? err.stack : err);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[AutoQA UnhandledRejection]', reason);
+});
+
 const app = express();
 const PORT = Number(process.env.PORT) || 3080;
 
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
-// In-memory state for active test runs & demo device telemetry
+// In-memory state for active test runs, demo telemetry, and SINGLETON per-device streams
 const activeRuns = new Map();
+const activeStreams = new Map(); // serial -> { cleanup: () => void }
 const demoState = { lastAction: '就绪 · 等待指令', lastX: null, lastY: null };
+
+function cleanupAllStreams() {
+  for (const [, entry] of activeStreams.entries()) {
+    try { entry.cleanup(); } catch {}
+  }
+  activeStreams.clear();
+}
+process.on('SIGINT', () => { cleanupAllStreams(); process.exit(0); });
+process.on('SIGTERM', () => { cleanupAllStreams(); process.exit(0); });
 
 function nowTime() {
   return new Date().toTimeString().slice(0, 8);
@@ -452,7 +470,59 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
     return res.status(400).json({ error: 'Demo device uses snapshot mode' });
   }
 
-  const settings = await getOrInitDeviceSettings(serial);
+  // HARD SINGLETON: immediately terminate any previous stream on this device
+  // so refreshing never leaks ffmpeg/screenrecord processes or saturates browser's 6-connection limit
+  const prev = activeStreams.get(serial);
+  if (prev) {
+    try { prev.cleanup(); } catch {}
+    activeStreams.delete(serial);
+  }
+
+  let closed = false;
+  let adbProc = null;
+  let ffProc = null;
+  let restartTimer = null;
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
+    if (adbProc) {
+      try { adbProc.stdout?.unpipe(); } catch {}
+      try { adbProc.kill('SIGKILL'); } catch {}
+      adbProc = null;
+    }
+    if (ffProc) {
+      try { ffProc.stdin?.destroy(); } catch {}
+      try { ffProc.kill('SIGKILL'); } catch {}
+      ffProc = null;
+    }
+    if (activeStreams.get(serial)?.cleanup === cleanup) {
+      activeStreams.delete(serial);
+    }
+    try {
+      if (!res.writableEnded) res.end();
+    } catch {}
+  };
+
+  activeStreams.set(serial, { cleanup });
+  req.on('close', cleanup);
+  req.on('error', cleanup);
+  res.on('close', cleanup);
+  res.on('error', cleanup);
+
+  let settings;
+  try {
+    settings = await getOrInitDeviceSettings(serial);
+  } catch {
+    cleanup();
+    return;
+  }
+  if (closed) return;
+
   const streamWidth = Math.max(240, Math.min(1440, Number(req.query.w) || settings.streamWidth || 480));
   const bitrate = Math.max(500000, Math.min(12000000, Number(req.query.bitrate) || settings.streamBitrate || 3000000));
 
@@ -460,25 +530,8 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
     'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
     'Cache-Control': 'no-cache, no-store, must-revalidate',
     Pragma: 'no-cache',
-    Connection: 'keep-alive',
+    Connection: 'close',
   });
-
-  let closed = false;
-  let adbProc = null;
-  let ffProc = null;
-
-  const cleanup = () => {
-    closed = true;
-    if (adbProc && !adbProc.killed) {
-      try { adbProc.kill('SIGKILL'); } catch {}
-    }
-    if (ffProc && !ffProc.killed) {
-      try { ffProc.kill('SIGKILL'); } catch {}
-    }
-  };
-
-  req.on('close', cleanup);
-  req.on('error', cleanup);
 
   // Step 1: Send 1 instant initial JPEG frame so static screens appear immediately (<0.5s)
   try {
@@ -497,59 +550,73 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
 
   if (closed) return;
 
-  // Step 2: Continuous H.264 -> FFmpeg -> MJPEG live stream (verified ~30 FPS on live devices)
+  // Step 2: Continuous H.264 -> FFmpeg -> MJPEG live stream (strictly 1 pipeline per device)
   const startPipeline = () => {
     if (closed) return;
-    adbProc = spawn(adb.ADB_BIN, [
-      '-s',
-      serial,
-      'exec-out',
-      `screenrecord --output-format=h264 --bit-rate ${bitrate} --time-limit 180 -`,
-    ]);
+    try {
+      adbProc = spawn(adb.ADB_BIN, [
+        '-s',
+        serial,
+        'exec-out',
+        `screenrecord --output-format=h264 --bit-rate ${bitrate} --time-limit 180 -`,
+      ]);
 
-    ffProc = spawn('ffmpeg', [
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-f',
-      'h264',
-      '-i',
-      'pipe:0',
-      '-vf',
-      `scale=${streamWidth}:-2`,
-      '-fps_mode',
-      'passthrough',
-      '-f',
-      'mpjpeg',
-      '-q:v',
-      '5',
-      '-flush_packets',
-      '1',
-      '-boundary_tag',
-      'frame',
-      'pipe:1',
-    ]);
+      ffProc = spawn('ffmpeg', [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-f',
+        'h264',
+        '-i',
+        'pipe:0',
+        '-vf',
+        `scale=${streamWidth}:-2`,
+        '-fps_mode',
+        'passthrough',
+        '-f',
+        'mpjpeg',
+        '-q:v',
+        '5',
+        '-flush_packets',
+        '1',
+        '-boundary_tag',
+        'frame',
+        'pipe:1',
+      ]);
 
-    adbProc.stdout.pipe(ffProc.stdin);
+      // Swallow EPIPE on stream teardown so it can NEVER throw uncaughtException
+      adbProc.stdout.on('error', () => {});
+      ffProc.stdin.on('error', () => {});
+      ffProc.stdout.on('error', () => {});
 
-    ffProc.stdout.on('data', (chunk) => {
-      if (!closed) {
-        try {
-          res.write(chunk);
-        } catch {
-          cleanup();
+      adbProc.stdout.pipe(ffProc.stdin);
+
+      ffProc.stdout.on('data', (chunk) => {
+        if (!closed && !res.writableEnded) {
+          try {
+            res.write(chunk);
+          } catch {
+            cleanup();
+          }
         }
-      }
-    });
+      });
 
-    ffProc.on('close', () => {
-      if (!closed) {
-        setTimeout(startPipeline, 250);
-      }
-    });
+      ffProc.on('close', () => {
+        if (adbProc) {
+          try { adbProc.kill('SIGKILL'); } catch {}
+          adbProc = null;
+        }
+        ffProc = null;
+        if (!closed) {
+          restartTimer = setTimeout(startPipeline, 400);
+        }
+      });
 
-    adbProc.on('error', () => cleanup());
-    ffProc.on('error', () => cleanup());
+      adbProc.on('error', () => cleanup());
+      ffProc.on('error', () => cleanup());
+    } catch {
+      cleanup();
+    }
   };
 
   startPipeline();
@@ -979,6 +1046,14 @@ if (fs.existsSync(DIST_DIR)) {
     res.sendFile(path.join(DIST_DIR, 'index.html'));
   });
 }
+
+// Global Express error handler
+app.use((err, _req, res, _next) => {
+  console.error('[AutoQA Express Error]', err && err.stack ? err.stack : err);
+  if (!res.headersSent) {
+    res.status(500).json({ ok: false, error: err?.message || 'Internal Server Error' });
+  }
+});
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`[AutoQA Server] running at http://localhost:${PORT}`);

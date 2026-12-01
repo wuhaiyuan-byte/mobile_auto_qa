@@ -84,6 +84,16 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   const [sizeMode, setSizeMode] = useState<'ppx' | 'fit'>('ppx');
 
   const dragStartRef = useRef<{ x: number; y: number; clientX: number; clientY: number } | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+
+  // Explicitly abort open MJPEG HTTP socket on unmount so Chrome never leaks connection slots
+  useEffect(() => {
+    return () => {
+      if (imgRef.current) {
+        imgRef.current.src = '';
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!activeDevice) return;
@@ -840,6 +850,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                     </div>
                   ) : (
                     <img
+                      ref={imgRef}
                       key={`${activeDevice.serial}-${settings.streamMode}-${settings.streamWidth}-${settings.streamBitrate}-${screenNonce}`}
                       src={previewSrc}
                       alt="Device live screen"
