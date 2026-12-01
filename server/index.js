@@ -173,7 +173,7 @@ function buildMidsceneYaml(suite, deviceSerial, enableCache) {
     ],
   };
 
-  return yaml.dump(doc, { lineWidth: 120, noRefs: true });
+  return yaml.dump(doc, { lineWidth: 120, noRefs: true, forceQuotes: true, quotingType: '"' });
 }
 
 // ==================== IPv4 LLM PROXY FOR MIDSCENE ====================
