@@ -11,10 +11,12 @@ const yaml = require('js-yaml');
 const { spawn } = require('child_process');
 const http = require('http');
 const https = require('https');
+const { WebSocketServer } = require('ws');
 const { readStore, writeStore } = require('./store');
 const adb = require('./adb');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
 const { runNativeLiveTest, normalizeChatEndpoint, postJsonIpv4 } = require('./visionRunner');
+const { isScrcpyAvailable, attachScrcpyWebSocket, cleanupAllScrcpy } = require('./scrcpyStream');
 
 // Global stability guards: never let EPIPE or unexpected async rejections crash the server
 process.on('uncaughtException', (err) => {
@@ -41,6 +43,7 @@ function cleanupAllStreams() {
     try { entry.cleanup(); } catch {}
   }
   activeStreams.clear();
+  cleanupAllScrcpy();
 }
 process.on('SIGINT', () => { cleanupAllStreams(); process.exit(0); });
 process.on('SIGTERM', () => { cleanupAllStreams(); process.exit(0); });
@@ -519,7 +522,7 @@ async function getOrInitDeviceSettings(serial) {
     streamWidth: 480,
     streamFps: 30,
     streamBitrate: 1500000,
-    streamMode: serial.startsWith('DEMO-') ? 'snapshot' : 'mjpeg',
+    streamMode: serial.startsWith('DEMO-') ? 'snapshot' : 'scrcpy',
   };
   store.deviceSettings[serial] = defaults;
   writeStore(store);
@@ -542,7 +545,7 @@ app.put('/api/devices/:serial/settings', async (req, res) => {
     streamWidth: Math.max(240, Math.min(1440, Number(body.streamWidth) || current.streamWidth)),
     streamFps: Math.max(5, Math.min(60, Number(body.streamFps) || current.streamFps)),
     streamBitrate: Math.max(500000, Math.min(12000000, Number(body.streamBitrate) || current.streamBitrate)),
-    streamMode: body.streamMode === 'snapshot' ? 'snapshot' : 'mjpeg',
+    streamMode: ['scrcpy', 'mjpeg', 'snapshot'].includes(body.streamMode) ? body.streamMode : 'scrcpy',
   };
   const store = readStore();
   if (!store.deviceSettings) store.deviceSettings = {};
@@ -1384,6 +1387,30 @@ app.use((err, _req, res, _next) => {
   }
 });
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[AutoQA Server] running at http://localhost:${PORT}`);
+const server = http.createServer(app);
+const wss = new WebSocketServer({ noServer: true });
+
+server.on('upgrade', (req, socket, head) => {
+  try {
+    const u = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const match = u.pathname.match(/^\/ws\/scrcpy\/(.+)$/);
+    if (!match) {
+      socket.destroy();
+      return;
+    }
+    const serial = decodeURIComponent(match[1]);
+    const maxSize = Number(u.searchParams.get('maxSize')) || 960;
+    const maxFps = Number(u.searchParams.get('fps')) || 30;
+    const bitrate = Number(u.searchParams.get('bitrate')) || 2000000;
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      attachScrcpyWebSocket(ws, serial, { maxSize, maxFps, bitrate });
+    });
+  } catch {
+    socket.destroy();
+  }
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`[AutoQA Server] running at http://localhost:${PORT} (scrcpy: ${isScrcpyAvailable() ? 'ready' : 'unavailable'})`);
 });

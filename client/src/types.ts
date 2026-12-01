@@ -34,7 +34,7 @@ export interface DeviceDisplaySettings {
   streamWidth: number;
   streamFps: number;
   streamBitrate: number;
-  streamMode: 'mjpeg' | 'snapshot';
+  streamMode: 'scrcpy' | 'mjpeg' | 'snapshot';
 }
 
 export interface ModelSlot {

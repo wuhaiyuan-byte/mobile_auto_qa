@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { DeviceDisplaySettings, DeviceItem } from '../types';
+import { ScrcpyPlayer } from './ScrcpyPlayer';
 
 interface DevicesPageProps {
   devices: DeviceItem[];
@@ -80,8 +81,8 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
     density: 480,
     streamWidth: 480,
     streamFps: 30,
-    streamBitrate: 3000000,
-    streamMode: 'mjpeg',
+    streamBitrate: 2000000,
+    streamMode: 'scrcpy',
   });
   const [savingSettings, setSavingSettings] = useState(false);
   const [detectingRes, setDetectingRes] = useState(false);
@@ -303,6 +304,9 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   const logicalWidth = Math.max(260, Math.min(480, Math.round(settings.screenWidth / dpr)));
   const logicalHeight = Math.round((logicalWidth * settings.screenHeight) / Math.max(1, settings.screenWidth));
 
+  const isLiveScrcpy = Boolean(
+    activeDevice && activeDevice.mode !== 'demo' && activeDevice.online && settings.streamMode === 'scrcpy'
+  );
   const isLiveMjpeg = Boolean(
     activeDevice && activeDevice.mode !== 'demo' && activeDevice.online && settings.streamMode === 'mjpeg'
   );
@@ -629,10 +633,10 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                 <h2 className="text-sm font-semibold text-zinc-950">
                   {activeDevice ? activeDevice.name : '实时画面'}
                 </h2>
-                {isLiveMjpeg && (
+                {(isLiveScrcpy || isLiveMjpeg) && (
                   <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-zinc-950 text-white text-[10px] font-mono">
                     <Radio className="w-2.5 h-2.5 animate-pulse" />
-                    LIVE STREAM
+                    {isLiveScrcpy ? 'SCRCPY H.264' : 'MJPEG STREAM'}
                   </span>
                 )}
               </div>
@@ -695,6 +699,18 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                   <div className="inline-flex rounded border border-zinc-300 bg-white p-0.5">
                     <button
                       type="button"
+                      onClick={() => handleSaveSettings({ ...settings, streamMode: 'scrcpy' })}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono ${
+                        settings.streamMode === 'scrcpy'
+                          ? 'bg-zinc-950 text-white'
+                          : 'text-zinc-500 hover:text-zinc-900'
+                      }`}
+                    >
+                      <Radio className="w-2.5 h-2.5" />
+                      极速H.264
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => handleSaveSettings({ ...settings, streamMode: 'mjpeg' })}
                       className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono ${
                         settings.streamMode === 'mjpeg'
@@ -702,8 +718,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                           : 'text-zinc-500 hover:text-zinc-900'
                       }`}
                     >
-                      <Radio className="w-2.5 h-2.5" />
-                      实时流
+                      MJPEG
                     </button>
                     <button
                       type="button"
@@ -857,6 +872,35 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                         {reconnectingId === activeDevice.id ? '正在重连...' : '一键重连此手机'}
                       </button>
                     </div>
+                  ) : isLiveScrcpy ? (
+                    <ScrcpyPlayer
+                      serial={activeDevice.serial}
+                      maxSize={Math.max(720, Math.round(settings.streamWidth * 2))}
+                      fps={settings.streamFps || 30}
+                      bitrate={settings.streamBitrate || 2000000}
+                      screenWidth={settings.screenWidth}
+                      screenHeight={settings.screenHeight}
+                      reconnectKey={screenNonce}
+                      onTap={async (x, y) => {
+                        setLastTapInfo(`点击 (${x}, ${y}) [${settings.screenWidth}×${settings.screenHeight}]`);
+                        await api.deviceAction(activeDevice.serial, { type: 'tap', x, y });
+                      }}
+                      onSwipe={async (x1, y1, x2, y2) => {
+                        setLastTapInfo(`滑动 (${x1}, ${y1}) → (${x2}, ${y2})`);
+                        await api.deviceAction(activeDevice.serial, {
+                          type: 'swipe',
+                          x1,
+                          y1,
+                          x2,
+                          y2,
+                          duration: 240,
+                        });
+                      }}
+                      onFallback={(reason) => {
+                        setLastTapInfo(reason);
+                        setSettings((s) => ({ ...s, streamMode: 'mjpeg' }));
+                      }}
+                    />
                   ) : (
                     <img
                       ref={imgRef}
