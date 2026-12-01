@@ -26,27 +26,33 @@ function resolveAdbBinary() {
 const ADB_BIN = resolveAdbBinary();
 
 function runAdb(args, options = {}) {
-  const timeout = options.timeout || 12000;
+  const timeout = options.timeout || 10000;
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       ADB_BIN,
       args,
       {
         timeout,
+        killSignal: 'SIGKILL',
         encoding: options.encoding || 'utf8',
         maxBuffer: 25 * 1024 * 1024,
       },
       (err, stdout, stderr) => {
         if (err) {
+          const timedOut = Boolean(err.killed || err.signal === 'SIGKILL' || err.code === 'ETIMEDOUT');
           resolve({
             ok: false,
+            timedOut,
             code: err.code,
             stdout: stdout || '',
-            stderr: stderr || err.message || 'ADB command failed',
+            stderr: timedOut
+              ? `操作超时 (${Math.round(timeout / 1000)}s)，请检查 IP、端口或配对码是否正确`
+              : stderr || err.message || 'ADB command failed',
           });
         } else {
           resolve({
             ok: true,
+            timedOut: false,
             code: 0,
             stdout: stdout || '',
             stderr: stderr || '',
@@ -54,6 +60,10 @@ function runAdb(args, options = {}) {
         }
       }
     );
+    // Close stdin immediately so adb pair/connect never hangs waiting for interactive input
+    if (child && child.stdin) {
+      try { child.stdin.end(); } catch {}
+    }
   });
 }
 
@@ -126,13 +136,22 @@ async function pairWifi(ip, port, pairingCode) {
     return { ok: false, message: '配对码应为 6 位数字' };
   }
   const target = `${String(ip).trim()}:${Number(port)}`;
-  const res = await runAdb(['pair', target, code], { timeout: 12000 });
+  const res = await runAdb(['pair', target, code], { timeout: 8000 });
   const output = `${res.stdout} ${res.stderr}`.trim();
   const paired = res.ok && /successfully paired/i.test(output);
+  if (res.timedOut) {
+    return {
+      ok: false,
+      target,
+      message: `配对超时（8 秒）：${target} 无响应或配对码错误，请重新打开手机配对弹窗再试`,
+    };
+  }
   return {
     ok: paired,
     target,
-    message: output || (paired ? `配对成功 ${target}` : `配对失败 ${target}`),
+    message: paired
+      ? `配对成功 ${target}`
+      : `配对失败：${output || '请确认配对端口与 6 位配对码是否正确'}`,
   };
 }
 

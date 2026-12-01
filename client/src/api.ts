@@ -7,16 +7,28 @@ import type {
   TestSuite,
 } from './types';
 
-async function request<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
-    ...options,
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || `HTTP ${res.status}`);
+async function request<T>(url: string, options?: RequestInit, timeoutMs = 15000): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      ...options,
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(text || `HTTP ${res.status}`);
+    }
+    return (await res.json()) as T;
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error('请求超时，请检查设备网络状态或重试');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
-  return res.json() as Promise<T>;
 }
 
 export const api = {
@@ -46,6 +58,12 @@ export const api = {
   reconnectTrusted: () =>
     request<{ ok: boolean; message: string }>('/api/devices/reconnect-trusted', {
       method: 'POST',
+    }),
+
+  reconnectDevice: (payload: { serial?: string; ip?: string; port?: number | null; mdnsInstance?: string }) =>
+    request<{ ok: boolean; serial?: string; message: string }>('/api/devices/reconnect', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   enableTcpip: (serial: string, port = 5555) =>

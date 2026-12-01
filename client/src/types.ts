@@ -20,6 +20,7 @@ export interface DeviceItem {
   mode: 'usb' | 'wifi' | 'demo';
   ip?: string;
   port?: number | null;
+  mdnsInstance?: string;
   note?: string;
   online: boolean;
   state: string;

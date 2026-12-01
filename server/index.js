@@ -152,6 +152,47 @@ app.get('/api/devices', async (_req, res) => {
     liveMap.set(d.serial, d);
   }
 
+  // Auto-remember any newly discovered live real device so it stays in the list with a reconnect button even after going offline
+  let storeDirty = false;
+  for (const d of liveRes.devices || []) {
+    const matchingMdns = (mdnsRes.services || []).find(
+      (s) => s.isConnectable && (d.serial.startsWith(s.instance) || d.serial === s.endpoint)
+    );
+    const existing = (store.savedDevices || []).find(
+      (s) =>
+        s.serial === d.serial ||
+        (matchingMdns && s.mdnsInstance && s.mdnsInstance === matchingMdns.instance)
+    );
+    if (existing) {
+      if (d.state === 'device' && existing.serial !== d.serial) {
+        existing.serial = d.serial;
+        storeDirty = true;
+      }
+      if (matchingMdns) {
+        if (existing.ip !== matchingMdns.ip || existing.port !== matchingMdns.port || existing.mdnsInstance !== matchingMdns.instance) {
+          existing.ip = matchingMdns.ip;
+          existing.port = matchingMdns.port;
+          existing.mdnsInstance = matchingMdns.instance;
+          storeDirty = true;
+        }
+      }
+    } else if (d.state === 'device') {
+      store.savedDevices.unshift({
+        id: `dev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: `${d.model}`,
+        serial: d.serial,
+        mode: d.mode,
+        ip: matchingMdns?.ip || (d.mode === 'wifi' ? d.serial.split(':')[0] : ''),
+        port: matchingMdns?.port || (d.mode === 'wifi' ? Number(d.serial.split(':')[1]) || 5555 : null),
+        mdnsInstance: matchingMdns?.instance || '',
+        note: '已信任设备，离线后可直接在卡片上点击重连（免二次配对）',
+        createdAt: new Date().toISOString(),
+      });
+      storeDirty = true;
+    }
+  }
+  if (storeDirty) writeStore(store);
+
   const saved = (store.savedDevices || []).map((d) => {
     const live = liveMap.get(d.serial);
     return {
@@ -161,7 +202,6 @@ app.get('/api/devices', async (_req, res) => {
     };
   });
 
-  // Also include live devices that are not in saved list
   const savedSerials = new Set(saved.map((s) => s.serial));
   const discovered = (liveRes.devices || [])
     .filter((d) => !savedSerials.has(d.serial))
@@ -182,6 +222,58 @@ app.get('/api/devices', async (_req, res) => {
     adbVersion: adbInfo.version,
     mdnsServices: (mdnsRes.services || []).filter((s) => s.isConnectable),
     devices: [...discovered, ...saved],
+  });
+});
+
+app.post('/api/devices/reconnect', async (req, res) => {
+  const { serial, ip, port, mdnsInstance } = req.body || {};
+  const mdns = await adb.listMdnsServices();
+  const connectable = (mdns.services || []).filter((s) => s.isConnectable);
+
+  // 1. Prefer matching mDNS broadcast (gets the latest port automatically without re-pairing!)
+  const matched =
+    connectable.find((s) => mdnsInstance && s.instance === mdnsInstance) ||
+    connectable.find((s) => serial && String(serial).startsWith(s.instance)) ||
+    connectable.find((s) => ip && s.ip === ip) ||
+    (connectable.length === 1 ? connectable[0] : null);
+
+  if (matched) {
+    const r = await adb.connectWifi(matched.ip, matched.port);
+    if (r.ok) {
+      const store = readStore();
+      const targetSaved = (store.savedDevices || []).find(
+        (d) => d.serial === serial || (mdnsInstance && d.mdnsInstance === mdnsInstance)
+      );
+      if (targetSaved) {
+        targetSaved.ip = matched.ip;
+        targetSaved.port = matched.port;
+        targetSaved.mdnsInstance = matched.instance;
+        targetSaved.serial = matched.endpoint;
+        writeStore(store);
+      }
+    }
+    return res.json({
+      ok: r.ok,
+      serial: matched.endpoint,
+      message: r.ok
+        ? `已重连 ${matched.endpoint}（自动发现最新端口，免二次配对）`
+        : r.message,
+    });
+  }
+
+  // 2. Fallback to saved IP:port
+  if (ip) {
+    const r = await adb.connectWifi(ip, port || 5555);
+    return res.json({
+      ok: r.ok,
+      serial: `${ip}:${port || 5555}`,
+      message: r.ok ? `已重连 ${ip}:${port || 5555}` : `重连失败：${r.message}（请确认手机已开启无线调试）`,
+    });
+  }
+
+  return res.json({
+    ok: false,
+    message: '未在局域网发现该设备，请确认手机已打开「无线调试」并连在同一个 Wi-Fi',
   });
 });
 

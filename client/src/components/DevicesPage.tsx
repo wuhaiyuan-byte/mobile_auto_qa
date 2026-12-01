@@ -59,7 +59,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   const [pairCode, setPairCode] = useState('');
 
   const [busy, setBusy] = useState(false);
-  const [reconnecting, setReconnecting] = useState(false);
+  const [reconnectingId, setReconnectingId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [screenNonce, setScreenNonce] = useState(Date.now());
   const [lastTapInfo, setLastTapInfo] = useState<string>('');
@@ -102,18 +102,23 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
     };
   }, [activeDevice?.serial]);
 
-  const handleReconnectTrusted = async () => {
-    setReconnecting(true);
+  const handleReconnectDevice = async (d: DeviceItem) => {
+    setReconnectingId(d.id);
     setFeedback(null);
     try {
-      const res = await api.reconnectTrusted();
+      const res = await api.reconnectDevice({
+        serial: d.serial,
+        ip: d.ip,
+        port: d.port,
+        mdnsInstance: d.mdnsInstance,
+      });
       setFeedback({ ok: res.ok, text: res.message });
       await onRefresh();
       setScreenNonce(Date.now());
     } catch (err: any) {
       setFeedback({ ok: false, text: err.message });
     } finally {
-      setReconnecting(false);
+      setReconnectingId(null);
     }
   };
 
@@ -183,24 +188,6 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
       await onRefresh();
     } catch (err: any) {
       setFeedback({ ok: false, text: err.message });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleReconnectSaved = async (d: DeviceItem) => {
-    if (!d.ip) return handleReconnectTrusted();
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const res = await api.connectWifi({
-        ip: d.ip,
-        port: d.port || 5555,
-        name: d.name,
-        save: false,
-      });
-      setFeedback({ ok: res.ok, text: res.message });
-      await onRefresh();
     } finally {
       setBusy(false);
     }
@@ -324,19 +311,11 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
         </div>
         <div className="flex items-center gap-2">
           <button
-            onClick={handleReconnectTrusted}
-            disabled={reconnecting || !adbInstalled}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50 transition-colors"
-          >
-            <Fingerprint className="w-3.5 h-3.5" />
-            {reconnecting ? '正在重连...' : '一键重连已信任设备（免配对）'}
-          </button>
-          <button
             onClick={() => onRefresh()}
             className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md border border-zinc-300 bg-white text-xs font-medium text-zinc-800 hover:border-zinc-950 transition-colors"
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            刷新列表
+            刷新设备列表
           </button>
         </div>
       </div>
@@ -504,6 +483,18 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                   <p>3. 插线授权后点「刷新列表」，可点 <strong>「转无线 5555」</strong> 后拔线运行。</p>
                 </div>
               )}
+
+              {feedback && (
+                <div
+                  className={`mt-3 px-3 py-2 rounded text-xs font-mono border ${
+                    feedback.ok
+                      ? 'bg-zinc-950 text-white border-zinc-950'
+                      : 'bg-zinc-100 text-zinc-900 border-zinc-400'
+                  }`}
+                >
+                  {feedback.text}
+                </div>
+              )}
             </div>
           </div>
 
@@ -553,12 +544,14 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
-                        {!d.online && d.mode === 'wifi' && (
+                        {d.mode !== 'demo' && !d.online && (
                           <button
-                            onClick={() => handleReconnectSaved(d)}
-                            className="px-2 py-1 rounded border border-zinc-950 text-xs font-medium text-zinc-950 hover:bg-zinc-950 hover:text-white transition-colors"
+                            onClick={() => handleReconnectDevice(d)}
+                            disabled={reconnectingId === d.id}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-zinc-950 text-xs font-medium text-zinc-950 hover:bg-zinc-950 hover:text-white disabled:opacity-50 transition-colors"
                           >
-                            重连
+                            <Fingerprint className="w-3 h-3" />
+                            {reconnectingId === d.id ? '重连中...' : '一键重连'}
                           </button>
                         )}
                         <button
@@ -827,17 +820,35 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                           aspectRatio: `${settings.screenWidth} / ${settings.screenHeight}`,
                         }
                   }
-                  className="rounded-[26px] border-[6px] border-zinc-900 bg-zinc-950 overflow-hidden shadow-md shrink-0 flex items-center justify-center"
+                  className="rounded-[26px] border-[6px] border-zinc-900 bg-zinc-950 overflow-hidden shadow-md shrink-0 flex items-center justify-center relative"
                 >
-                  <img
-                    key={`${activeDevice.serial}-${settings.streamMode}-${settings.streamWidth}-${settings.streamBitrate}-${screenNonce}`}
-                    src={previewSrc}
-                    alt="Device live screen"
-                    draggable={false}
-                    onMouseDown={handlePointerDown}
-                    onMouseUp={handlePointerUp}
-                    className="w-full h-full object-contain block cursor-crosshair select-none"
-                  />
+                  {activeDevice.mode !== 'demo' && !activeDevice.online ? (
+                    <div className="flex flex-col items-center justify-center text-center px-6 space-y-3 text-zinc-300">
+                      <Wifi className="w-7 h-7 text-zinc-500" />
+                      <div className="text-sm font-medium text-white">设备当前已离线</div>
+                      <div className="text-[11px] text-zinc-400 leading-relaxed">
+                        已配对过指纹的手机无需二次配对，请确认手机已开启「无线调试」后直接点击下方重连
+                      </div>
+                      <button
+                        onClick={() => handleReconnectDevice(activeDevice)}
+                        disabled={reconnectingId === activeDevice.id}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-white text-zinc-950 text-xs font-semibold hover:bg-zinc-200 disabled:opacity-50 transition-colors"
+                      >
+                        <Fingerprint className="w-3.5 h-3.5" />
+                        {reconnectingId === activeDevice.id ? '正在重连...' : '一键重连此手机'}
+                      </button>
+                    </div>
+                  ) : (
+                    <img
+                      key={`${activeDevice.serial}-${settings.streamMode}-${settings.streamWidth}-${settings.streamBitrate}-${screenNonce}`}
+                      src={previewSrc}
+                      alt="Device live screen"
+                      draggable={false}
+                      onMouseDown={handlePointerDown}
+                      onMouseUp={handlePointerUp}
+                      className="w-full h-full object-contain block cursor-crosshair select-none"
+                    />
+                  )}
                 </div>
               </div>
 
