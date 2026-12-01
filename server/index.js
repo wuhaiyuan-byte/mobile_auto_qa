@@ -9,6 +9,8 @@ const fs = require('fs');
 const os = require('os');
 const yaml = require('js-yaml');
 const { spawn } = require('child_process');
+const http = require('http');
+const https = require('https');
 const { readStore, writeStore } = require('./store');
 const adb = require('./adb');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
@@ -26,7 +28,7 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3080;
 
 app.use(cors());
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '50mb' }));
 
 // In-memory state for active test runs, demo telemetry, and SINGLETON per-device streams
 const activeRuns = new Map();
@@ -87,17 +89,32 @@ function buildEnvLines(modelConfig) {
   return lines.join('\n');
 }
 
+function normalizeBaseUrlForMidscene(baseUrl) {
+  const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  if (/\/chat\/completions$/i.test(clean)) return clean.replace(/\/chat\/completions$/i, '');
+  if (/\/(v1|v1beta\/openai|compatible-mode\/v1)$/i.test(clean)) return clean;
+  return `${clean}/v1`;
+}
+
+function buildProxyBaseUrl(realBaseUrl) {
+  const normalized = normalizeBaseUrlForMidscene(realBaseUrl);
+  if (!normalized) return '';
+  const encoded = Buffer.from(normalized, 'utf8').toString('base64url');
+  return `http://127.0.0.1:${PORT}/api/llm-proxy/${encoded}`;
+}
+
 function buildEnvObject(modelConfig) {
   const env = { ...process.env };
   const d = modelConfig.defaultModel || {};
-  if (d.baseUrl) env.MIDSCENE_MODEL_BASE_URL = d.baseUrl;
+  if (d.baseUrl) env.MIDSCENE_MODEL_BASE_URL = buildProxyBaseUrl(d.baseUrl);
   if (d.apiKey) env.MIDSCENE_MODEL_API_KEY = d.apiKey;
   if (d.modelName) env.MIDSCENE_MODEL_NAME = d.modelName;
   if (d.family) env.MIDSCENE_MODEL_FAMILY = d.family;
 
   if (modelConfig.insight?.enabled) {
     const i = modelConfig.insight;
-    env.MIDSCENE_INSIGHT_MODEL_BASE_URL = i.baseUrl || d.baseUrl || '';
+    env.MIDSCENE_INSIGHT_MODEL_BASE_URL = buildProxyBaseUrl(i.baseUrl || d.baseUrl || '');
     env.MIDSCENE_INSIGHT_MODEL_API_KEY = i.apiKey || d.apiKey || '';
     env.MIDSCENE_INSIGHT_MODEL_NAME = i.modelName || d.modelName || '';
     env.MIDSCENE_INSIGHT_MODEL_FAMILY = i.family || 'openai';
@@ -105,7 +122,7 @@ function buildEnvObject(modelConfig) {
 
   if (modelConfig.locate?.enabled) {
     const l = modelConfig.locate;
-    env.MIDSCENE_LOCATE_MODEL_BASE_URL = l.baseUrl || '';
+    env.MIDSCENE_LOCATE_MODEL_BASE_URL = buildProxyBaseUrl(l.baseUrl || '');
     env.MIDSCENE_LOCATE_MODEL_API_KEY = l.apiKey || '';
     env.MIDSCENE_LOCATE_MODEL_NAME = l.modelName || '';
     env.MIDSCENE_LOCATE_MODEL_FAMILY = l.family || 'qwen3-vl';
@@ -118,9 +135,19 @@ function buildEnvObject(modelConfig) {
     env.HTTPS_PROXY = modelConfig.options.httpsProxy;
     env.HTTP_PROXY = modelConfig.options.httpsProxy;
   }
+
+  // Force IPv4-first DNS resolution inside Node 22 Midscene subprocess
+  env.NODE_OPTIONS = `${env.NODE_OPTIONS ? env.NODE_OPTIONS + ' ' : ''}--dns-result-order=ipv4first`;
+
+  const node22Bin = path.join(__dirname, '..', '.runtime', 'node22', 'bin');
+  const pathParts = [];
+  if (fs.existsSync(node22Bin)) pathParts.push(node22Bin);
   if (adb.ADB_BIN && adb.ADB_BIN !== 'adb') {
     env.MIDSCENE_ADB_PATH = adb.ADB_BIN;
-    env.PATH = `${path.dirname(adb.ADB_BIN)}:${env.PATH || ''}`;
+    pathParts.push(path.dirname(adb.ADB_BIN));
+  }
+  if (pathParts.length) {
+    env.PATH = `${pathParts.join(':')}:${env.PATH || ''}`;
   }
   return env;
 }
@@ -148,6 +175,56 @@ function buildMidsceneYaml(suite, deviceSerial, enableCache) {
 
   return yaml.dump(doc, { lineWidth: 120, noRefs: true });
 }
+
+// ==================== IPv4 LLM PROXY FOR MIDSCENE ====================
+// Transparently forwards Midscene OpenAI-compatible requests over IPv4 (family: 4)
+// so undici never stalls on unreachable IPv6 records.
+app.all('/api/llm-proxy/:encodedBase/*', (req, res) => {
+  let targetBase;
+  try {
+    targetBase = Buffer.from(req.params.encodedBase, 'base64url').toString('utf8');
+  } catch {
+    return res.status(400).json({ error: 'Invalid proxy target' });
+  }
+  const restPath = req.params[0] || '';
+  const targetUrl = new URL(`${targetBase.replace(/\/+$/, '')}/${restPath}`);
+  const lib = targetUrl.protocol === 'http:' ? http : https;
+  const payload =
+    req.method === 'GET' || req.method === 'HEAD' ? null : JSON.stringify(req.body || {});
+
+  const fwdHeaders = {
+    'Content-Type': 'application/json',
+  };
+  if (req.headers.authorization) fwdHeaders.Authorization = req.headers.authorization;
+  if (payload !== null) fwdHeaders['Content-Length'] = Buffer.byteLength(payload);
+
+  const upReq = lib.request(
+    {
+      hostname: targetUrl.hostname,
+      port: targetUrl.port || (targetUrl.protocol === 'http:' ? 80 : 443),
+      path: `${targetUrl.pathname}${targetUrl.search}`,
+      method: req.method,
+      family: 4,
+      timeout: 60000,
+      headers: fwdHeaders,
+    },
+    (upRes) => {
+      res.status(upRes.statusCode || 502);
+      if (upRes.headers['content-type']) {
+        res.setHeader('Content-Type', upRes.headers['content-type']);
+      }
+      upRes.pipe(res);
+    }
+  );
+  upReq.on('timeout', () => upReq.destroy(new Error('Upstream timeout (60s)')));
+  upReq.on('error', (err) => {
+    if (!res.headersSent) {
+      res.status(502).json({ error: { message: `IPv4 Proxy error: ${err.message}` } });
+    }
+  });
+  if (payload !== null) upReq.write(payload);
+  upReq.end();
+});
 
 // ==================== SYSTEM ====================
 app.get('/api/system/status', async (_req, res) => {
@@ -917,11 +994,18 @@ function executeLiveMidsceneRun(run, suite, modelConfig) {
   const tmpFile = path.join(os.tmpdir(), `autoqa-${run.id}.yaml`);
   fs.writeFileSync(tmpFile, yamlText, 'utf8');
 
-  run.logs.push(`[${nowTime()}] 生成临时 Midscene YAML: ${tmpFile}`);
-  run.logs.push(`[${nowTime()}] 调用 npx @midscene/cli run --file ${tmpFile}`);
+  const node22 = path.join(__dirname, '..', '.runtime', 'node22', 'bin', 'node');
+  const midsceneBin = path.join(__dirname, '..', '.runtime', 'midscene', 'node_modules', '.bin', 'midscene');
+  const env = buildEnvObject(modelConfig);
 
-  const child = spawn('npx', ['--yes', '@midscene/cli', 'run', '--file', tmpFile], {
-    env: buildEnvObject(modelConfig),
+  run.logs.push(`[${nowTime()}] 启动原生官方 Midscene 引擎 (Node 22 + @midscene/cli)`);
+  run.logs.push(`[${nowTime()}] 目标真机: ${run.deviceSerial}`);
+  run.logs.push(`[${nowTime()}] 模型接口: ${env.MIDSCENE_MODEL_BASE_URL} | 模型: ${env.MIDSCENE_MODEL_NAME}`);
+  run.logs.push(`[${nowTime()}] YAML 路径: ${tmpFile}`);
+
+  const child = spawn(node22, [midsceneBin, tmpFile], {
+    env,
+    cwd: path.join(__dirname, '..', '.runtime', 'midscene'),
   });
 
   run.steps.forEach((s) => {
@@ -935,7 +1019,11 @@ function executeLiveMidsceneRun(run, suite, modelConfig) {
 
   child.stderr.on('data', (chunk) => {
     const lines = chunk.toString().split('\n').filter(Boolean);
-    for (const l of lines) run.logs.push(`[${nowTime()}] [stderr] ${l}`);
+    for (const l of lines) run.logs.push(`[${nowTime()}] ${l}`);
+  });
+
+  child.on('error', (err) => {
+    run.logs.push(`[${nowTime()}] 启动失败: ${err.message}`);
   });
 
   child.on('close', (code) => {
@@ -950,7 +1038,7 @@ function executeLiveMidsceneRun(run, suite, modelConfig) {
     run.steps.forEach((s) => {
       s.status = ok ? 'passed' : 'failed';
       s.durationMs = avgMs;
-      s.message = ok ? 'Midscene CLI 执行通过' : `Midscene CLI 退出码 ${code}，请查看下方日志`;
+      s.message = ok ? '官方 Midscene 执行通过' : `官方 Midscene 退出码 ${code}，请查看下方日志`;
     });
     run.summary = {
       total: run.steps.length,
@@ -959,7 +1047,7 @@ function executeLiveMidsceneRun(run, suite, modelConfig) {
       passRate: ok ? 100 : 0,
       estimatedTokens: run.steps.filter((s) => s.type !== 'runAdbShell').length * 1800,
     };
-    run.logs.push(`[${nowTime()}] 进程结束，退出码: ${code}`);
+    run.logs.push(`[${nowTime()}] Midscene 执行结束，退出码: ${code}，总耗时 ${(run.durationMs / 1000).toFixed(2)}s`);
 
     const store = readStore();
     store.reports.unshift(JSON.parse(JSON.stringify(run)));
@@ -1028,19 +1116,24 @@ app.post('/api/runs/start', (req, res) => {
 
   activeRuns.set(runId, run);
   if (mode === 'live') {
-    getOrInitDeviceSettings(serial)
-      .then((devSettings) =>
-        runNativeLiveTest(run, suite, modelConfig, devSettings, (completedRun) => {
-          const s = readStore();
-          s.reports.unshift(JSON.parse(JSON.stringify(completedRun)));
-          s.reports = s.reports.slice(0, 50);
-          writeStore(s);
-        })
-      )
-      .catch((err) => {
-        run.status = 'failed';
-        run.logs.push(`[${nowTime()}] 执行异常: ${err.message}`);
-      });
+    const midsceneBin = path.join(__dirname, '..', '.runtime', 'midscene', 'node_modules', '.bin', 'midscene');
+    if (fs.existsSync(midsceneBin)) {
+      executeLiveMidsceneRun(run, suite, modelConfig);
+    } else {
+      getOrInitDeviceSettings(serial)
+        .then((devSettings) =>
+          runNativeLiveTest(run, suite, modelConfig, devSettings, (completedRun) => {
+            const s = readStore();
+            s.reports.unshift(JSON.parse(JSON.stringify(completedRun)));
+            s.reports = s.reports.slice(0, 50);
+            writeStore(s);
+          })
+        )
+        .catch((err) => {
+          run.status = 'failed';
+          run.logs.push(`[${nowTime()}] 执行异常: ${err.message}`);
+        });
+    }
   } else {
     executeDemoRun(run, suite, modelConfig);
   }
