@@ -366,6 +366,9 @@ function subscribeScrcpyH264(serial, options = {}, callbacks = {}) {
         }
       };
 
+      let emittedFrameCount = 0;
+      let coldKickTimer = null;
+
       const feedFramer = createAnnexBFramer((nal, nalType) => {
         if (nalType === 7) {
           session.sps = nal;
@@ -381,10 +384,23 @@ function subscribeScrcpyH264(serial, options = {}, callbacks = {}) {
           if (session.sps) parts.push(session.sps);
           if (session.pps) parts.push(session.pps);
           parts.push(nal);
-          broadcast(Buffer.concat(parts), true);
+          const initAu = Buffer.concat(parts);
+          emittedFrameCount++;
+          broadcast(initAu, true);
+          // On static screens, some Android encoders emit only 1 IDR and then go silent.
+          // Resend initAu once at 120ms if no 2nd frame arrives so JMuxer & FFmpeg flush immediately.
+          if (emittedFrameCount === 1 && !coldKickTimer) {
+            coldKickTimer = setTimeout(() => {
+              coldKickTimer = null;
+              if (!session.closed && emittedFrameCount === 1 && session.sps && session.pps && session.lastIdr) {
+                broadcast(Buffer.concat([session.sps, session.pps, session.lastIdr]), true);
+              }
+            }, 120);
+          }
           return;
         }
         if (nalType === 1) {
+          emittedFrameCount++;
           broadcast(nal, false);
         }
       });
