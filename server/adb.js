@@ -132,8 +132,8 @@ async function pairWifi(ip, port, pairingCode) {
     return { ok: false, message: '配对 IP 或端口格式无效' };
   }
   const code = String(pairingCode || '').trim();
-  if (!/^\d{4,8}$/.test(code)) {
-    return { ok: false, message: '配对码应为 6 位数字' };
+  if (!/^[\x21-\x7e]{4,64}$/.test(code)) {
+    return { ok: false, message: '配对码格式无效（应为 6 位数字或有效二维码密码）' };
   }
   const target = `${String(ip).trim()}:${Number(port)}`;
   const res = await runAdb(['pair', target, code], { timeout: 8000 });

@@ -570,7 +570,7 @@ app.get('/api/devices/usb-scan', async (_req, res) => {
 app.post('/api/devices/qr-session/start', async (_req, res) => {
   const id = `qr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   const serviceName = `studio-${crypto.randomBytes(4).toString('hex')}`;
-  const password = crypto.randomBytes(5).toString('hex');
+  const password = String(crypto.randomInt(100000, 999999));
   // Official Android 11+ Wireless Debugging QR payload format
   const qrPayload = `WIFI:T:ADB;S:${serviceName};P:${password};;`;
   const qrSvg = await QRCode.toString(qrPayload, {
