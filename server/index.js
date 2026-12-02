@@ -275,21 +275,71 @@ app.get('/api/devices', async (_req, res) => {
     ? await Promise.all([adb.listLiveDevices(), adb.listMdnsServices()])
     : [{ ok: false, devices: [] }, { ok: false, services: [] }];
 
-  const liveMap = new Map();
-  for (const d of liveRes.devices || []) {
-    liveMap.set(d.serial, d);
+  // Deduplicate live devices: Android mDNS often exposes the SAME physical phone twice
+  // (once as `adb-xxx._adb-tls-connect._tcp` and once as `192.168.x.x:port`).
+  const connectableMdns = (mdnsRes.services || []).filter((s) => s.isConnectable);
+  const instanceByEndpoint = new Map();
+  const endpointByInstance = new Map();
+  for (const svc of connectableMdns) {
+    instanceByEndpoint.set(svc.endpoint, svc);
+    endpointByInstance.set(svc.instance, svc);
   }
 
-  // Auto-remember any newly discovered live real device so it stays in the list with a reconnect button even after going offline
-  let storeDirty = false;
+  const getCanonicalKey = (serial) => {
+    const s = String(serial || '');
+    if (instanceByEndpoint.has(s)) return instanceByEndpoint.get(s).instance;
+    for (const svc of connectableMdns) {
+      if (s.startsWith(`${svc.instance}.`)) return svc.instance;
+    }
+    return s;
+  };
+
+  // Deduplicate liveRes.devices by canonical physical device key (prefer IP:port over _adb-tls-connect._tcp)
+  const dedupedLive = [];
+  const seenLiveKeys = new Map();
   for (const d of liveRes.devices || []) {
-    const matchingMdns = (mdnsRes.services || []).find(
-      (s) => s.isConnectable && (d.serial.startsWith(s.instance) || d.serial === s.endpoint)
-    );
+    const key = getCanonicalKey(d.serial);
+    const prevIdx = seenLiveKeys.get(key);
+    const isIpPort = /^\d{1,3}(\.\d{1,3}){3}:\d+$/.test(d.serial);
+    if (prevIdx === undefined) {
+      seenLiveKeys.set(key, dedupedLive.length);
+      dedupedLive.push(d);
+    } else if (isIpPort) {
+      dedupedLive[prevIdx] = d;
+    }
+  }
+
+  const liveMap = new Map();
+  const liveByCanonical = new Map();
+  for (const d of dedupedLive) {
+    liveMap.set(d.serial, d);
+    liveByCanonical.set(getCanonicalKey(d.serial), d);
+  }
+
+  // Deduplicate savedDevices if duplicates of the same physical phone were previously saved
+  let storeDirty = false;
+  const dedupedSaved = [];
+  const seenSavedKeys = new Set();
+  for (const s of store.savedDevices || []) {
+    const key = s.mode === 'demo' ? s.id : s.mdnsInstance || getCanonicalKey(s.serial);
+    if (seenSavedKeys.has(key)) {
+      storeDirty = true;
+      continue;
+    }
+    seenSavedKeys.add(key);
+    dedupedSaved.push(s);
+  }
+  store.savedDevices = dedupedSaved;
+
+  // Sync live devices with savedDevices
+  for (const d of dedupedLive) {
+    const canon = getCanonicalKey(d.serial);
+    const matchingMdns = endpointByInstance.get(canon) || instanceByEndpoint.get(d.serial);
     const existing = (store.savedDevices || []).find(
       (s) =>
         s.serial === d.serial ||
-        (matchingMdns && s.mdnsInstance && s.mdnsInstance === matchingMdns.instance)
+        (matchingMdns && s.mdnsInstance && s.mdnsInstance === matchingMdns.instance) ||
+        (s.mode !== 'demo' && getCanonicalKey(s.serial) === canon)
     );
     if (existing) {
       if (d.state === 'device' && existing.serial !== d.serial) {
@@ -297,7 +347,11 @@ app.get('/api/devices', async (_req, res) => {
         storeDirty = true;
       }
       if (matchingMdns) {
-        if (existing.ip !== matchingMdns.ip || existing.port !== matchingMdns.port || existing.mdnsInstance !== matchingMdns.instance) {
+        if (
+          existing.ip !== matchingMdns.ip ||
+          existing.port !== matchingMdns.port ||
+          existing.mdnsInstance !== matchingMdns.instance
+        ) {
           existing.ip = matchingMdns.ip;
           existing.port = matchingMdns.port;
           existing.mdnsInstance = matchingMdns.instance;
@@ -322,7 +376,7 @@ app.get('/api/devices', async (_req, res) => {
   if (storeDirty) writeStore(store);
 
   const saved = (store.savedDevices || []).map((d) => {
-    const live = liveMap.get(d.serial);
+    const live = liveMap.get(d.serial) || liveByCanonical.get(d.mdnsInstance || getCanonicalKey(d.serial));
     return {
       ...d,
       online: d.mode === 'demo' ? true : live?.state === 'device',
@@ -330,9 +384,11 @@ app.get('/api/devices', async (_req, res) => {
     };
   });
 
-  const savedSerials = new Set(saved.map((s) => s.serial));
-  const discovered = (liveRes.devices || [])
-    .filter((d) => !savedSerials.has(d.serial))
+  const savedCanonical = new Set(
+    saved.map((s) => (s.mode === 'demo' ? s.id : s.mdnsInstance || getCanonicalKey(s.serial)))
+  );
+  const discovered = dedupedLive
+    .filter((d) => !savedCanonical.has(getCanonicalKey(d.serial)))
     .map((d) => ({
       id: `live-${d.serial}`,
       name: `${d.model} (${d.mode === 'wifi' ? 'Wi-Fi' : 'USB'})`,
@@ -717,6 +773,17 @@ app.post('/api/devices/tcpip', async (req, res) => {
   const { serial, port = 5555 } = req.body || {};
   const result = await adb.enableTcpip(serial, port);
   res.json(result);
+});
+
+app.patch('/api/devices/saved/:id', (req, res) => {
+  const store = readStore();
+  const target = (store.savedDevices || []).find((d) => d.id === req.params.id);
+  if (!target) return res.status(404).json({ ok: false, error: '设备不存在' });
+  const nextName = String(req.body?.name || '').trim();
+  if (!nextName) return res.status(400).json({ ok: false, error: '设备名称不能为空' });
+  target.name = nextName;
+  writeStore(store);
+  res.json({ ok: true, device: target });
 });
 
 app.delete('/api/devices/saved/:id', (req, res) => {

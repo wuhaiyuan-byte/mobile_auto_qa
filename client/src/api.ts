@@ -109,6 +109,12 @@ export const api = {
       body: JSON.stringify({ serial, port }),
     }),
 
+  renameSavedDevice: (id: string, name: string) =>
+    request<{ ok: boolean; device: DeviceItem }>(`/api/devices/saved/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+
   deleteSavedDevice: (id: string) =>
     request<{ ok: boolean }>(`/api/devices/saved/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
