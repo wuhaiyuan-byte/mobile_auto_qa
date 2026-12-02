@@ -256,7 +256,7 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
       throw new Error(`ADB 端口转发失败: ${fwdRes.stderr}`);
     }
 
-    // 3. Launch scrcpy-server with properly typed :long MediaCodec option
+    // 3. Launch scrcpy-server with Baseline Profile (profile=1, max-bframes=0) + 100ms repeat-previous-frame
     const serverCmd = [
       `CLASSPATH=${SCRCPY_JAR_REMOTE}`,
       'app_process',
@@ -279,7 +279,7 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
       'send_device_meta=false',
       'send_codec_meta=false',
       'send_dummy_byte=false',
-      'video_codec_options=i-frame-interval=1,repeat-previous-frame-after:long=100000',
+      'video_codec_options=profile=1,max-bframes=0,i-frame-interval=1,repeat-previous-frame-after:long=100000',
     ].join(' ');
 
     adbProc = spawn(adb.ADB_BIN, ['-s', serial, 'shell', serverCmd]);

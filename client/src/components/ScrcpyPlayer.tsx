@@ -78,15 +78,33 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
       jmuxer = new JMuxer({
         node: videoEl,
         mode: 'video',
-        flushingTime: 10,
+        flushingTime: 0,
+        maxDelay: 0,
+        clearBuffer: true,
         fps: fps || 30,
         debug: false,
-        onError: () => {},
+        onError: () => {
+          // Self-heal MSE SourceBuffer errors without killing the whole stream
+          try { jmuxer?.reset(); } catch {}
+        },
       });
     } catch {
       onFallback('视频解码器初始化失败，已自动切回 MJPEG 模式');
       return;
     }
+
+    // Jump straight back to live edge when returning from another browser tab
+    const onVisibilityChange = () => {
+      if (destroyed || document.visibilityState !== 'visible') return;
+      if (videoEl.buffered.length > 0) {
+        const end = videoEl.buffered.end(videoEl.buffered.length - 1);
+        try {
+          videoEl.currentTime = Math.max(0, end - 0.03);
+        } catch {}
+      }
+      videoEl.play().catch(() => {});
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${proto}//${window.location.host}/ws/scrcpy/${encodeURIComponent(serial)}?maxSize=${maxSize}&fps=${fps}&bitrate=${bitrate}${forceFresh ? '&fresh=1' : ''}`;
@@ -183,6 +201,7 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
       videoEl.removeEventListener('loadeddata', onVideoDecoded);
       videoEl.removeEventListener('playing', onVideoDecoded);
       videoEl.removeEventListener('resize', onVideoDecoded);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       try { ws?.close(); } catch {}
       try { jmuxer?.destroy(); } catch {}
     };
