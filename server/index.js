@@ -37,7 +37,8 @@ app.use(express.json({ limit: '50mb' }));
 // In-memory state for active test runs, process handles, demo telemetry, and SINGLETON per-device streams
 const activeRuns = new Map();
 const activeRunControls = new Map(); // runId -> { stop: () => void, pause: () => void, resume: () => void }
-const activeStreams = new Map(); // serial -> { cleanup: () => void }
+const activeStreams = new Map();
+const lastJpegCache = new Map(); // serial -> { buffer, ts } for <5ms zero-black-screen switching // serial -> { cleanup: () => void }
 const qrSessions = new Map(); // sessionId -> { ... }
 const demoState = { lastAction: '就绪 · 等待指令', lastX: null, lastY: null };
 
@@ -1051,6 +1052,18 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
   });
   res.flushHeaders();
 
+  // Instant <5ms cached frame on switch so MJPEG NEVER flashes black while FFmpeg decodes frame #1
+  const cachedJpeg = lastJpegCache.get(serial);
+  if (cachedJpeg && cachedJpeg.buffer && cachedJpeg.buffer.length > 0 && Date.now() - cachedJpeg.ts < 60000) {
+    try {
+      res.write(
+        `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${cachedJpeg.buffer.length}\r\n\r\n`
+      );
+      res.write(cachedJpeg.buffer);
+      res.write('\r\n');
+    } catch {}
+  }
+
   // Helper: attach low-delay FFmpeg H.264 -> MJPEG transcoder with stale-frame backpressure dropping
   const spawnMjpegFfmpeg = () => {
     const ff = spawn('ffmpeg', [
@@ -1088,6 +1101,7 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
         if (end === -1) break;
         const frame = buf.subarray(start, end + 2);
         buf = buf.subarray(end + 2);
+        lastJpegCache.set(serial, { buffer: Buffer.from(frame), ts: Date.now() });
         if (!closed && !res.writableEnded && !res.writableNeedDrain) {
           try {
             res.write(
@@ -1193,6 +1207,15 @@ app.get('/api/devices/:serial/screenshot', async (req, res) => {
     res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     return res.send(svg);
+  }
+  // Fast underlay path: return recent in-memory JPEG frame in <5ms instead of blocking 600ms on adb screencap
+  if (req.query.fast === '1') {
+    const cached = lastJpegCache.get(serial);
+    if (cached && cached.buffer && cached.buffer.length > 0 && Date.now() - cached.ts < 60000) {
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'no-store');
+      return res.send(cached.buffer);
+    }
   }
   const snap = await adb.captureScreenshot(serial);
   if (!snap.ok) {

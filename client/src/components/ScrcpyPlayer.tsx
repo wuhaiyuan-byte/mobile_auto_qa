@@ -57,6 +57,8 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
     let destroyed = false;
     let ws: WebSocket | null = null;
     let jmuxer: any = null;
+    let jmuxerReady = false;
+    const preReadyQueue: Uint8Array[] = [];
     let bytesAccum = 0;
     let decoded = false;
 
@@ -65,33 +67,53 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
 
     const onVideoDecoded = () => {
       if (destroyed) return;
-      if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+      if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0 && videoEl.readyState >= 2) {
         decoded = true;
         setHasRenderedFrame(true);
       }
     };
-    videoEl.addEventListener('loadeddata', onVideoDecoded);
     videoEl.addEventListener('playing', onVideoDecoded);
-    videoEl.addEventListener('resize', onVideoDecoded);
+    videoEl.addEventListener('timeupdate', onVideoDecoded);
+    videoEl.addEventListener('loadeddata', onVideoDecoded);
+
+    const flushPreReady = () => {
+      if (destroyed || !jmuxer) return;
+      jmuxerReady = true;
+      while (preReadyQueue.length > 0) {
+        const chunk = preReadyQueue.shift();
+        if (chunk) {
+          try { jmuxer.feed({ video: chunk }); } catch {}
+        }
+      }
+      if (videoEl.paused) videoEl.play().catch(() => {});
+    };
 
     try {
       jmuxer = new JMuxer({
         node: videoEl,
         mode: 'video',
-        flushingTime: 0,
-        maxDelay: 0,
+        flushingTime: 30,
+        maxDelay: 120,
         clearBuffer: true,
         fps: fps || 30,
         debug: false,
+        onReady: () => {
+          flushPreReady();
+        },
         onError: () => {
           // Self-heal MSE SourceBuffer errors without killing the whole stream
           try { jmuxer?.reset(); } catch {}
         },
-      });
+      } as any);
     } catch {
       onFallback('视频解码器初始化失败，已自动切回 MJPEG 模式');
       return;
     }
+
+    // Safety net: if MediaSource opened before onReady listener or silently, flush queue after 180ms
+    const readySafetyTimer = setTimeout(() => {
+      if (!destroyed && !jmuxerReady) flushPreReady();
+    }, 180);
 
     // Jump straight back to live edge when returning from another browser tab
     const onVisibilityChange = () => {
@@ -169,8 +191,14 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
 
       if (ev.data instanceof ArrayBuffer) {
         bytesAccum += ev.data.byteLength;
+        const unit = new Uint8Array(ev.data);
+        if (!jmuxerReady) {
+          // Buffer warm SPS+PPS+IDR chunks until MediaSource fires sourceopen (onReady)
+          if (preReadyQueue.length < 30) preReadyQueue.push(unit);
+          return;
+        }
         try {
-          jmuxer.feed({ video: new Uint8Array(ev.data) });
+          jmuxer.feed({ video: unit });
           if (videoEl.paused) videoEl.play().catch(() => {});
         } catch {}
       }
@@ -195,12 +223,13 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
 
     return () => {
       destroyed = true;
+      clearTimeout(readySafetyTimer);
       clearTimeout(watchdogTimer);
       clearInterval(liveCatchupTimer);
       clearInterval(bitrateTimer);
-      videoEl.removeEventListener('loadeddata', onVideoDecoded);
       videoEl.removeEventListener('playing', onVideoDecoded);
-      videoEl.removeEventListener('resize', onVideoDecoded);
+      videoEl.removeEventListener('timeupdate', onVideoDecoded);
+      videoEl.removeEventListener('loadeddata', onVideoDecoded);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       try { ws?.close(); } catch {}
       try { jmuxer?.destroy(); } catch {}
@@ -240,9 +269,9 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
       {/* Instant real screenshot underlay: guarantees ZERO black screen while H.264 initializes */}
       {!hasRenderedFrame && (
         <img
-          src={`/api/devices/${encodeURIComponent(serial)}/screenshot?t=${underlayNonce}`}
+          src={`/api/devices/${encodeURIComponent(serial)}/screenshot?fast=1&t=${underlayNonce}`}
           alt=""
-          className="absolute inset-0 w-full h-full object-contain opacity-85 pointer-events-none select-none"
+          className="absolute inset-0 w-full h-full object-contain opacity-95 pointer-events-none select-none"
         />
       )}
 

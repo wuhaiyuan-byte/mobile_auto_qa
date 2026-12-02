@@ -268,7 +268,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   const previewSrc = activeDevice
     ? isLiveMjpeg
       ? `/api/devices/${encodeURIComponent(activeDevice.serial)}/stream?w=${settings.streamWidth}&fps=${settings.streamFps || 30}&bitrate=${settings.streamBitrate}&t=${screenNonce}`
-      : `/api/devices/${encodeURIComponent(activeDevice.serial)}/screenshot?t=${screenNonce}`
+      : `/api/devices/${encodeURIComponent(activeDevice.serial)}/screenshot?fast=1&t=${screenNonce}`
     : '';
 
   const firstRealIp = devices.find((d) => d.mode !== 'demo' && d.ip)?.ip || '192.168.3.78';
