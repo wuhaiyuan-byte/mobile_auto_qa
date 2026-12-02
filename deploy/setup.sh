@@ -5,7 +5,7 @@ set -euo pipefail
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 RUNTIME_DIR="${APP_DIR}/.runtime"
 NODE_VER="v22.14.0"
-SCRCPY_VER="2.7"
+SCRCPY_VER="3.1"
 NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmmirror.com}"
 
 echo "=================================================="

@@ -5,8 +5,17 @@ const net = require('net');
 const path = require('path');
 const adb = require('./adb');
 
-const SCRCPY_VERSION = '2.7';
-const SCRCPY_JAR_LOCAL = path.join(__dirname, '..', '.runtime', `scrcpy-server-v${SCRCPY_VERSION}`);
+function resolveScrcpyBinary() {
+  const candidates = [
+    { version: '3.1', file: path.join(__dirname, '..', '.runtime', 'scrcpy-server-v3.1') },
+    { version: '2.7', file: path.join(__dirname, '..', '.runtime', 'scrcpy-server-v2.7') },
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c.file)) return c;
+  }
+  return candidates[0];
+}
+
 const SCRCPY_JAR_REMOTE = '/data/local/tmp/scrcpy-server.jar';
 
 const pushedSerials = new Set();
@@ -103,7 +112,7 @@ function createAnnexBFramer(onNalUnit) {
 }
 
 function isScrcpyAvailable() {
-  return fs.existsSync(SCRCPY_JAR_LOCAL);
+  return fs.existsSync(resolveScrcpyBinary().file);
 }
 
 function cleanupAllScrcpy() {
@@ -227,84 +236,101 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
   ws.on('error', detachInitial);
 
   try {
+    const scrcpyBin = resolveScrcpyBinary();
     // 0. Ensure phone screen is awake
     execAdbSimple(['-s', serial, 'shell', 'input', 'keyevent', '224'], 2500).catch(() => {});
 
-    // 1. Push scrcpy-server jar once per device serial
-    if (!pushedSerials.has(serial) || forceFresh) {
-      const pushRes = await execAdbSimple(['-s', serial, 'push', SCRCPY_JAR_LOCAL, SCRCPY_JAR_REMOTE], 8000);
+    // 1. Push scrcpy-server jar once per device serial + version
+    const pushKey = `${serial}@${scrcpyBin.version}`;
+    if (!pushedSerials.has(pushKey) || forceFresh) {
+      const pushRes = await execAdbSimple(['-s', serial, 'push', scrcpyBin.file, SCRCPY_JAR_REMOTE], 8000);
       if (session.closed) return;
       if (!pushRes.ok) {
         throw new Error(`推送 scrcpy-server 失败: ${pushRes.stderr}`);
       }
-      pushedSerials.add(serial);
+      pushedSerials.add(pushKey);
     }
 
-    // 2. Allocate ephemeral port and forward to abstract scrcpy socket
-    localPort = await getFreePort();
-    if (session.closed) return;
-    const scidHex = crypto.randomBytes(4).toString('hex').replace(/^./, '1');
-    const socketName = `scrcpy_${scidHex}`;
-
-    const fwdRes = await execAdbSimple(
-      ['-s', serial, 'forward', `tcp:${localPort}`, `localabstract:${socketName}`],
-      5000
-    );
-    if (session.closed) return;
-    if (!fwdRes.ok) {
-      pushedSerials.delete(serial);
-      throw new Error(`ADB 端口转发失败: ${fwdRes.stderr}`);
-    }
-
-    // 3. Launch scrcpy-server with Baseline Profile (profile=1, max-bframes=0) + 100ms repeat-previous-frame
-    const serverCmd = [
-      `CLASSPATH=${SCRCPY_JAR_REMOTE}`,
-      'app_process',
-      '/',
-      'com.genymobile.scrcpy.Server',
-      SCRCPY_VERSION,
-      `scid=${scidHex}`,
-      'log_level=error',
-      'video=true',
-      'audio=false',
-      'control=false',
-      'stay_awake=true',
-      'tunnel_forward=true',
-      'raw_stream=true',
-      'video_codec=h264',
-      `max_size=${maxSize}`,
-      `video_bit_rate=${bitrate}`,
-      `max_fps=${maxFps}`,
-      'send_frame_meta=false',
-      'send_device_meta=false',
-      'send_codec_meta=false',
-      'send_dummy_byte=false',
-      'video_codec_options=profile=1,max-bframes=0,i-frame-interval=1,repeat-previous-frame-after:long=100000',
-    ].join(' ');
-
-    adbProc = spawn(adb.ADB_BIN, ['-s', serial, 'shell', serverCmd]);
-    let stderrBuf = '';
-    adbProc.stderr.on('data', (d) => { stderrBuf += d.toString(); });
-    adbProc.stdout.on('data', (d) => { stderrBuf += d.toString(); });
-    adbProc.on('close', () => {
-      if (!session.closed && !videoSocket) {
-        pushedSerials.delete(serial);
-        for (const client of session.clients) {
-          try {
-            if (client.readyState === client.OPEN) {
-              client.send(JSON.stringify({ type: 'error', message: `scrcpy-server 退出: ${stderrBuf.slice(0, 160)}` }));
-            }
-          } catch {}
-        }
-        session.cleanup();
+    // 2. Launch scrcpy-server with automatic 2-attempt retry (handles transient Android 15/MagicOS app_process aborts)
+    let connected = null;
+    let lastLaunchErr = '';
+    for (let attempt = 1; attempt <= 2 && !session.closed; attempt++) {
+      if (localPort) {
+        await execAdbSimple(['-s', serial, 'forward', '--remove', `tcp:${localPort}`], 2000).catch(() => {});
+        localPort = null;
       }
-    });
+      localPort = await getFreePort();
+      if (session.closed) return;
 
-    const { socket, firstChunk } = await connectTcpWithRetry(localPort, 5000, () => session.closed);
+      const scidHex = crypto.randomBytes(4).toString('hex').replace(/^./, '1');
+      const socketName = `scrcpy_${scidHex}`;
+      const fwdRes = await execAdbSimple(
+        ['-s', serial, 'forward', `tcp:${localPort}`, `localabstract:${socketName}`],
+        5000
+      );
+      if (session.closed) return;
+      if (!fwdRes.ok) {
+        lastLaunchErr = `ADB 端口转发失败: ${fwdRes.stderr}`;
+        continue;
+      }
+
+      const serverCmd = [
+        `CLASSPATH=${SCRCPY_JAR_REMOTE}`,
+        'app_process',
+        '/',
+        'com.genymobile.scrcpy.Server',
+        scrcpyBin.version,
+        `scid=${scidHex}`,
+        'log_level=error',
+        'video=true',
+        'audio=false',
+        'control=false',
+        'stay_awake=true',
+        'tunnel_forward=true',
+        'raw_stream=true',
+        'video_codec=h264',
+        `max_size=${maxSize}`,
+        `video_bit_rate=${bitrate}`,
+        `max_fps=${maxFps}`,
+        'send_frame_meta=false',
+        'send_device_meta=false',
+        'send_codec_meta=false',
+        'send_dummy_byte=false',
+        'video_codec_options=profile=1,max-bframes=0,i-frame-interval=1,repeat-previous-frame-after:long=100000',
+      ].join(' ');
+
+      let attemptExited = false;
+      let stderrBuf = '';
+      adbProc = spawn(adb.ADB_BIN, ['-s', serial, 'shell', serverCmd]);
+      adbProc.stderr.on('data', (d) => { stderrBuf += d.toString(); });
+      adbProc.stdout.on('data', (d) => { stderrBuf += d.toString(); });
+      adbProc.on('close', () => {
+        attemptExited = true;
+      });
+
+      try {
+        connected = await connectTcpWithRetry(localPort, 4000, () => session.closed || attemptExited);
+        break;
+      } catch (e) {
+        lastLaunchErr = stderrBuf.trim() || e.message;
+        try { adbProc?.kill('SIGKILL'); } catch {}
+        adbProc = null;
+        if (attempt < 2 && !session.closed) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+    }
+
     if (session.closed) {
-      try { socket.destroy(); } catch {}
+      if (connected?.socket) try { connected.socket.destroy(); } catch {}
       return;
     }
+    if (!connected) {
+      pushedSerials.delete(pushKey);
+      throw new Error(`scrcpy-server 启动失败: ${lastLaunchErr.slice(0, 160)}`);
+    }
+
+    const { socket, firstChunk } = connected;
     videoSocket = socket;
     session.ready = true;
 
