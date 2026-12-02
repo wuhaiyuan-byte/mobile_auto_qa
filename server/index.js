@@ -1751,9 +1751,10 @@ server.on('upgrade', (req, socket, head) => {
     const maxSize = Number(u.searchParams.get('maxSize')) || 960;
     const maxFps = Number(u.searchParams.get('fps')) || 30;
     const bitrate = Number(u.searchParams.get('bitrate')) || 2000000;
+    const fresh = u.searchParams.get('fresh') === '1';
 
     wss.handleUpgrade(req, socket, head, (ws) => {
-      attachScrcpyWebSocket(ws, serial, { maxSize, maxFps, bitrate });
+      attachScrcpyWebSocket(ws, serial, { maxSize, maxFps, bitrate, fresh });
     });
   } catch {
     socket.destroy();

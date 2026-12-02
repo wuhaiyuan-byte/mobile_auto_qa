@@ -9,11 +9,7 @@ const SCRCPY_VERSION = '2.7';
 const SCRCPY_JAR_LOCAL = path.join(__dirname, '..', '.runtime', `scrcpy-server-v${SCRCPY_VERSION}`);
 const SCRCPY_JAR_REMOTE = '/data/local/tmp/scrcpy-server.jar';
 
-// Cache devices that already have scrcpy-server.jar pushed to avoid redundant Wi-Fi uploads
 const pushedSerials = new Set();
-
-// Warm session pool: 1 active scrcpy-server per device serial, kept warm for 15s on tab switch
-// serial -> { key, clients: Set<ws>, configChunks: Buffer[], lastKeyFrame: Buffer | null, idleTimer, cleanup, ready }
 const activeScrcpySessions = new Map();
 
 function execAdbSimple(args, timeout = 8000) {
@@ -36,7 +32,7 @@ function getFreePort() {
   });
 }
 
-function connectTcpWithRetry(port, maxWaitMs = 4500, isClosedFn = () => false) {
+function connectTcpWithRetry(port, maxWaitMs = 5000, isClosedFn = () => false) {
   const deadline = Date.now() + maxWaitMs;
   return new Promise((resolve, reject) => {
     const attempt = () => {
@@ -69,7 +65,6 @@ function connectTcpWithRetry(port, maxWaitMs = 4500, isClosedFn = () => false) {
   });
 }
 
-// Inspect Annex-B H.264 NAL type in chunk to cache SPS(7)/PPS(8) and IDR(5) for instant warm reconnects
 function inspectH264Chunk(chunk) {
   let hasConfig = false;
   let hasIdr = false;
@@ -110,21 +105,22 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
   const maxSize = Math.max(480, Math.min(1600, Math.round(Number(options.maxSize) || 960)));
   const maxFps = Math.max(15, Math.min(60, Math.round(Number(options.maxFps) || 30)));
   const bitrate = Math.max(500000, Math.min(8000000, Math.round(Number(options.bitrate) || 2000000)));
+  const forceFresh = Boolean(options.fresh);
   const sessionKey = `${maxSize}:${maxFps}:${bitrate}`;
 
-  // 1. FAST PATH: Reuse warm scrcpy-server session if same device & settings (<50ms instant startup!)
+  // 1. FAST PATH: Reuse warm scrcpy-server ONLY when we have complete SPS/PPS + full GOP since last IDR
   const existing = activeScrcpySessions.get(serial);
-  if (existing && existing.key === sessionKey && !existing.closed) {
+  if (!forceFresh && existing && existing.key === sessionKey && !existing.closed && existing.ready && existing.configChunk && existing.gopChunks.length > 0) {
     if (existing.idleTimer) {
       clearTimeout(existing.idleTimer);
       existing.idleTimer = null;
     }
     existing.clients.add(ws);
-    if (existing.ready && ws.readyState === ws.OPEN) {
+    if (ws.readyState === ws.OPEN) {
       ws.send(JSON.stringify({ type: 'ready', maxSize, maxFps, bitrate, warm: true }));
-      if (existing.configChunk) ws.send(existing.configChunk, { binary: true });
-      if (existing.lastKeyFrame && existing.lastKeyFrame !== existing.configChunk) {
-        ws.send(existing.lastKeyFrame, { binary: true });
+      ws.send(existing.configChunk, { binary: true });
+      for (const c of existing.gopChunks) {
+        if (c !== existing.configChunk) ws.send(c, { binary: true });
       }
     }
     const detach = () => {
@@ -140,7 +136,6 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
     return;
   }
 
-  // Different settings -> tear down old session first
   if (existing) {
     try { existing.cleanup(); } catch {}
     activeScrcpySessions.delete(serial);
@@ -156,7 +151,8 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
     ready: false,
     clients: new Set([ws]),
     configChunk: null,
-    lastKeyFrame: null,
+    gopChunks: [], // Complete list of chunks from latest IDR onward (never truncated!)
+    gopBytes: 0,
     idleTimer: null,
     cleanup: () => {
       if (session.closed) return;
@@ -197,7 +193,6 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
   const detachInitial = () => {
     session.clients.delete(ws);
     if (session.clients.size === 0 && !session.closed) {
-      // Keep warm for 15s so switching between Devices <-> Test Studio is instantaneous
       session.idleTimer = setTimeout(() => {
         if (session.clients.size === 0) session.cleanup();
       }, 15000);
@@ -207,8 +202,11 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
   ws.on('error', detachInitial);
 
   try {
-    // 1. Push scrcpy-server jar only once per device serial
-    if (!pushedSerials.has(serial)) {
+    // 0. Ensure phone screen is awake (prevents black screen when phone slept)
+    execAdbSimple(['-s', serial, 'shell', 'input', 'keyevent', '224'], 2500).catch(() => {});
+
+    // 1. Push scrcpy-server jar once per device serial
+    if (!pushedSerials.has(serial) || forceFresh) {
       const pushRes = await execAdbSimple(['-s', serial, 'push', SCRCPY_JAR_LOCAL, SCRCPY_JAR_REMOTE], 8000);
       if (session.closed) return;
       if (!pushRes.ok) {
@@ -233,7 +231,7 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
       throw new Error(`ADB 端口转发失败: ${fwdRes.stderr}`);
     }
 
-    // 3. Launch scrcpy-server with repeat-previous-frame-after=100000 (100ms) so static screens render INSTANTLY in JMuxer!
+    // 3. Launch scrcpy-server with stay_awake + 100ms repeat-previous-frame-after
     const serverCmd = [
       `CLASSPATH=${SCRCPY_JAR_REMOTE}`,
       'app_process',
@@ -245,6 +243,7 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
       'video=true',
       'audio=false',
       'control=false',
+      'stay_awake=true',
       'tunnel_forward=true',
       'raw_stream=true',
       'video_codec=h264',
@@ -276,7 +275,6 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
       }
     });
 
-    // 4. Connect to forwarded TCP port (fast 60ms retry) and broadcast raw H.264 to all attached clients
     const { socket, firstChunk } = await connectTcpWithRetry(localPort, 5000, () => session.closed);
     if (session.closed) {
       try { socket.destroy(); } catch {}
@@ -289,7 +287,13 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
       if (session.closed) return;
       const { hasConfig, hasIdr } = inspectH264Chunk(chunk);
       if (hasConfig) session.configChunk = chunk;
-      if (hasIdr) session.lastKeyFrame = chunk;
+      if (hasIdr) {
+        session.gopChunks = [chunk];
+        session.gopBytes = chunk.length;
+      } else if (session.gopChunks.length > 0 && session.gopBytes + chunk.length < 512 * 1024) {
+        session.gopChunks.push(chunk);
+        session.gopBytes += chunk.length;
+      }
 
       for (const client of session.clients) {
         if (client.readyState !== client.OPEN) continue;

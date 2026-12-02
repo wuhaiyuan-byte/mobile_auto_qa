@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import JMuxer from 'jmuxer';
+import { RefreshCw } from 'lucide-react';
 
 interface ScrcpyPlayerProps {
   serial: string;
@@ -28,14 +29,26 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const dragStartRef = useRef<{ x: number; y: number; clientX: number; clientY: number } | null>(null);
-  const [status, setStatus] = useState<'connecting' | 'streaming'>('connecting');
+
+  // `hasRenderedFrame` becomes true ONLY when <video> actually decodes real pixels (videoWidth > 0).
+  // Until then, we show an instant screenshot underlay so the user NEVER stares at a black screen!
+  const [hasRenderedFrame, setHasRenderedFrame] = useState(false);
   const [bytesSec, setBytesSec] = useState(0);
+  const [internalRetry, setInternalRetry] = useState(0);
+  const [forceFresh, setForceFresh] = useState(false);
+  const [statusLabel, setStatusLabel] = useState('正在唤醒并连接实时流...');
+  const [underlayNonce, setUnderlayNonce] = useState(Date.now());
+
+  useEffect(() => {
+    setInternalRetry(0);
+    setForceFresh(false);
+    setUnderlayNonce(Date.now());
+  }, [serial, reconnectKey]);
 
   useEffect(() => {
     const videoEl = videoRef.current;
     if (!videoEl) return;
 
-    // Check MSE support; fallback immediately if unsupported
     if (typeof window === 'undefined' || !('MediaSource' in window)) {
       onFallback('当前浏览器不支持 MSE 硬件解码，已自动切回 MJPEG 模式');
       return;
@@ -45,8 +58,21 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
     let ws: WebSocket | null = null;
     let jmuxer: any = null;
     let bytesAccum = 0;
+    let decoded = false;
 
-    setStatus('connecting');
+    setHasRenderedFrame(false);
+    setStatusLabel(forceFresh ? '正在重置解码器并重新拉流...' : '正在建立 scrcpy 实时流...');
+
+    const onVideoDecoded = () => {
+      if (destroyed) return;
+      if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+        decoded = true;
+        setHasRenderedFrame(true);
+      }
+    };
+    videoEl.addEventListener('loadeddata', onVideoDecoded);
+    videoEl.addEventListener('playing', onVideoDecoded);
+    videoEl.addEventListener('resize', onVideoDecoded);
 
     try {
       jmuxer = new JMuxer({
@@ -63,23 +89,47 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
     }
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws/scrcpy/${encodeURIComponent(serial)}?maxSize=${maxSize}&fps=${fps}&bitrate=${bitrate}`;
+    const wsUrl = `${proto}//${window.location.host}/ws/scrcpy/${encodeURIComponent(serial)}?maxSize=${maxSize}&fps=${fps}&bitrate=${bitrate}${forceFresh ? '&fresh=1' : ''}`;
     ws = new WebSocket(wsUrl);
     ws.binaryType = 'arraybuffer';
 
-    // Catch-up timer: keep video locked to the live edge (<150ms buffer)
+    // Anti-black-screen watchdog: if no real video frame decodes within 4.5s, auto-heal!
+    const watchdogTimer = setTimeout(() => {
+      if (destroyed || decoded) return;
+      if (videoEl.videoWidth > 0) {
+        decoded = true;
+        setHasRenderedFrame(true);
+        return;
+      }
+      if (internalRetry < 1) {
+        // Auto-retry once with a clean fresh scrcpy session + fresh IDR keyframe
+        setForceFresh(true);
+        setInternalRetry((n) => n + 1);
+      } else {
+        // Seamless auto-fallback to MJPEG so user NEVER gets stuck on a black screen
+        onFallback('H.264 画面未出帧，已自动切换至 MJPEG 保障画面显示');
+      }
+    }, 4500);
+
+    // Live-edge chase + keep playing
     const liveCatchupTimer = setInterval(() => {
-      if (!videoEl || videoEl.buffered.length === 0) return;
-      const end = videoEl.buffered.end(videoEl.buffered.length - 1);
-      if (end - videoEl.currentTime > 0.35) {
-        try {
-          videoEl.currentTime = Math.max(0, end - 0.05);
-        } catch {}
+      if (!videoEl) return;
+      if (!decoded && videoEl.videoWidth > 0) {
+        decoded = true;
+        setHasRenderedFrame(true);
+      }
+      if (videoEl.buffered.length > 0) {
+        const end = videoEl.buffered.end(videoEl.buffered.length - 1);
+        if (end - videoEl.currentTime > 0.35) {
+          try {
+            videoEl.currentTime = Math.max(0, end - 0.05);
+          } catch {}
+        }
       }
       if (videoEl.paused) {
         videoEl.play().catch(() => {});
       }
-    }, 600);
+    }, 500);
 
     const bitrateTimer = setInterval(() => {
       setBytesSec(bytesAccum);
@@ -92,7 +142,7 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'ready') {
-            setStatus('streaming');
+            setStatusLabel('已连通，等待首帧渲染...');
             videoEl.play().catch(() => {});
           } else if (msg.type === 'error') {
             onFallback(msg.message || 'scrcpy 启动失败，已自动降级为 MJPEG');
@@ -103,11 +153,17 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
 
       if (ev.data instanceof ArrayBuffer) {
         bytesAccum += ev.data.byteLength;
-        setStatus('streaming');
         try {
           jmuxer.feed({ video: new Uint8Array(ev.data) });
           if (videoEl.paused) videoEl.play().catch(() => {});
         } catch {}
+      }
+    };
+
+    ws.onclose = () => {
+      if (!destroyed && !decoded && internalRetry < 1) {
+        setForceFresh(true);
+        setInternalRetry((n) => n + 1);
       }
     };
 
@@ -119,12 +175,16 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
 
     return () => {
       destroyed = true;
+      clearTimeout(watchdogTimer);
       clearInterval(liveCatchupTimer);
       clearInterval(bitrateTimer);
+      videoEl.removeEventListener('loadeddata', onVideoDecoded);
+      videoEl.removeEventListener('playing', onVideoDecoded);
+      videoEl.removeEventListener('resize', onVideoDecoded);
       try { ws?.close(); } catch {}
       try { jmuxer?.destroy(); } catch {}
     };
-  }, [serial, maxSize, fps, bitrate, reconnectKey]);
+  }, [serial, maxSize, fps, bitrate, reconnectKey, internalRetry, forceFresh]);
 
   const mapPointer = (e: React.MouseEvent<HTMLVideoElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -155,7 +215,16 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
   };
 
   return (
-    <div className="relative w-full h-full bg-zinc-950 flex items-center justify-center">
+    <div className="relative w-full h-full bg-zinc-950 flex items-center justify-center overflow-hidden">
+      {/* Instant real screenshot underlay: guarantees ZERO black screen while H.264 initializes */}
+      {!hasRenderedFrame && (
+        <img
+          src={`/api/devices/${encodeURIComponent(serial)}/screenshot?t=${underlayNonce}`}
+          alt=""
+          className="absolute inset-0 w-full h-full object-contain opacity-85 pointer-events-none select-none"
+        />
+      )}
+
       <video
         ref={videoRef}
         autoPlay
@@ -163,16 +232,32 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
         playsInline
         onMouseDown={handleMouseDown}
         onMouseUp={handleMouseUp}
-        className="w-full h-full object-contain block cursor-crosshair select-none"
+        className={`relative z-10 w-full h-full object-contain block cursor-crosshair select-none transition-opacity duration-200 ${
+          hasRenderedFrame ? 'opacity-100' : 'opacity-0'
+        }`}
       />
-      {status === 'connecting' && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-zinc-950/85 text-zinc-300 pointer-events-none">
-          <div className="w-5 h-5 border-2 border-zinc-600 border-t-white rounded-full animate-spin mb-2" />
-          <span className="text-[11px] font-mono">正在建立 scrcpy 硬件流...</span>
+
+      {!hasRenderedFrame && (
+        <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full bg-zinc-950/85 border border-zinc-700 text-zinc-200 text-[10px] font-mono whitespace-nowrap">
+          <div className="w-2.5 h-2.5 border border-zinc-500 border-t-white rounded-full animate-spin" />
+          <span>{statusLabel}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setForceFresh(true);
+              setUnderlayNonce(Date.now());
+              setInternalRetry((n) => n + 1);
+            }}
+            className="ml-1 text-zinc-400 hover:text-white"
+            title="强制刷新画面"
+          >
+            <RefreshCw className="w-3 h-3" />
+          </button>
         </div>
       )}
-      {status === 'streaming' && bytesSec > 0 && (
-        <div className="absolute top-2 right-2 px-1.5 py-0.5 rounded bg-zinc-950/75 text-zinc-200 text-[9px] font-mono pointer-events-none">
+
+      {hasRenderedFrame && bytesSec > 0 && (
+        <div className="absolute top-2 right-2 z-20 px-1.5 py-0.5 rounded bg-zinc-950/75 text-zinc-200 text-[9px] font-mono pointer-events-none">
           H.264 · {Math.round(bytesSec / 1024)} KB/s
         </div>
       )}
