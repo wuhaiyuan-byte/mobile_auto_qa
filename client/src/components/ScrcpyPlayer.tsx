@@ -52,7 +52,7 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
       jmuxer = new JMuxer({
         node: videoEl,
         mode: 'video',
-        flushingTime: 30,
+        flushingTime: 10,
         fps: fps || 30,
         debug: false,
         onError: () => {},
