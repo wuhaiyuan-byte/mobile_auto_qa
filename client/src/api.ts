@@ -1,4 +1,5 @@
 import type {
+  ConnectedDeviceInfo,
   DeviceDisplaySettings,
   DeviceItem,
   ModelConfig,
@@ -38,15 +39,51 @@ export const api = {
     request<{ adbInstalled: boolean; adbVersion: string | null; devices: DeviceItem[] }>('/api/devices'),
 
   connectWifi: (payload: { ip: string; port: number; name?: string; save?: boolean }) =>
-    request<{ ok: boolean; message: string; target?: string }>('/api/devices/connect', {
+    request<{ ok: boolean; message: string; target?: string; device?: ConnectedDeviceInfo | null }>(
+      '/api/devices/connect',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  pairWifi: (payload: { ip: string; port: number; pairingCode: string }) =>
+    request<{
+      ok: boolean;
+      message: string;
+      autoConnected?: boolean;
+      device?: ConnectedDeviceInfo | null;
+    }>('/api/devices/pair', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  pairWifi: (payload: { ip: string; port: number; pairingCode: string }) =>
-    request<{ ok: boolean; message: string }>('/api/devices/pair', {
+  confirmAddDevice: (payload: ConnectedDeviceInfo & { name: string }) =>
+    request<{ ok: boolean; device: DeviceItem }>('/api/devices/confirm-add', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  scanUsbDevices: () =>
+    request<{ ok: boolean; devices: ConnectedDeviceInfo[] }>('/api/devices/usb-scan'),
+
+  startQrSession: () =>
+    request<{ id: string; qrSvg: string; phase: string; message: string; expiresAt: number }>(
+      '/api/devices/qr-session/start',
+      { method: 'POST' }
+    ),
+
+  getQrSession: (id: string) =>
+    request<{
+      id: string;
+      phase: 'waiting_scan' | 'pairing' | 'connecting' | 'ready' | 'error' | 'expired';
+      message: string;
+      device: ConnectedDeviceInfo | null;
+    }>(`/api/devices/qr-session/${encodeURIComponent(id)}`),
+
+  cancelQrSession: (id: string) =>
+    request<{ ok: boolean }>(`/api/devices/qr-session/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
 
   disconnectWifi: (target?: string) =>

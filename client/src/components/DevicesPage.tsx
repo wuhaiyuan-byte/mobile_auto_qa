@@ -10,7 +10,6 @@ import {
   MessageSquare,
   Check,
   Terminal,
-  Link2,
   Unlink,
   Smartphone,
   SlidersHorizontal,
@@ -21,10 +20,13 @@ import {
   ChevronUp,
   Fingerprint,
   Maximize2,
+  Plus,
+  QrCode,
 } from 'lucide-react';
 import { api } from '../api';
 import type { DeviceDisplaySettings, DeviceItem } from '../types';
 import { ScrcpyPlayer } from './ScrcpyPlayer';
+import { AddDeviceWizard } from './AddDeviceWizard';
 
 interface DevicesPageProps {
   devices: DeviceItem[];
@@ -50,31 +52,12 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   onSelectDevice,
   onRefresh,
 }) => {
-  const [connectTab, setConnectTab] = useState<'wifi' | 'pair' | 'usb'>('wifi');
-  const firstReal = devices.find((d) => d.mode !== 'demo' && d.ip);
-  const [wifiIp, setWifiIp] = useState(firstReal?.ip || '192.168.3.78');
-  const [wifiPort, setWifiPort] = useState(String(firstReal?.port || 5555));
-  const [wifiName, setWifiName] = useState('');
-
-  const [pairIp, setPairIp] = useState(firstReal?.ip || '192.168.3.78');
-  const [pairPort, setPairPort] = useState('');
-  const [pairCode, setPairCode] = useState('');
-
-  useEffect(() => {
-    const real = devices.find((d) => d.mode !== 'demo' && d.ip);
-    if (real?.ip) {
-      setWifiIp((prev) => (prev === '192.168.3.78' || !prev ? real.ip! : prev));
-      setPairIp((prev) => (prev === '192.168.3.78' || !prev ? real.ip! : prev));
-    }
-  }, [devices]);
-
-  const [busy, setBusy] = useState(false);
+  const [wizardOpen, setWizardOpen] = useState(false);
   const [reconnectingId, setReconnectingId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [screenNonce, setScreenNonce] = useState(Date.now());
   const [lastTapInfo, setLastTapInfo] = useState<string>('');
 
-  // Per-device display & resolution settings
   const [settings, setSettings] = useState<DeviceDisplaySettings>({
     screenWidth: 1080,
     screenHeight: 2400,
@@ -87,21 +70,15 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   const [savingSettings, setSavingSettings] = useState(false);
   const [detectingRes, setDetectingRes] = useState(false);
   const [settingsSavedHint, setSettingsSavedHint] = useState(false);
-
-  // Default COLLAPSED so settings never obstruct the phone screen
   const [showSettingsPanel, setShowSettingsPanel] = useState(false);
-  // Default 1:1 logical ppx size matching actual phone proportions
   const [sizeMode, setSizeMode] = useState<'ppx' | 'fit'>('ppx');
 
   const dragStartRef = useRef<{ x: number; y: number; clientX: number; clientY: number } | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
 
-  // Explicitly abort open MJPEG HTTP socket on unmount so Chrome never leaks connection slots
   useEffect(() => {
     return () => {
-      if (imgRef.current) {
-        imgRef.current.src = '';
-      }
+      if (imgRef.current) imgRef.current.src = '';
     };
   }, []);
 
@@ -174,47 +151,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
     }
   };
 
-  const handleWifiConnect = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const res = await api.connectWifi({
-        ip: wifiIp,
-        port: Number(wifiPort) || 5555,
-        name: wifiName,
-        save: true,
-      });
-      setFeedback({ ok: res.ok, text: res.message });
-      await onRefresh();
-    } catch (err: any) {
-      setFeedback({ ok: false, text: err.message });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleWifiPair = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const res = await api.pairWifi({
-        ip: pairIp,
-        port: Number(pairPort),
-        pairingCode: pairCode,
-      });
-      setFeedback({ ok: res.ok, text: res.message });
-      await onRefresh();
-    } catch (err: any) {
-      setFeedback({ ok: false, text: err.message });
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleTcpip = async (serial: string) => {
-    setBusy(true);
     setFeedback(null);
     try {
       const res = await api.enableTcpip(serial, 5555);
@@ -222,20 +159,13 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
       await onRefresh();
     } catch (err: any) {
       setFeedback({ ok: false, text: err.message });
-    } finally {
-      setBusy(false);
     }
   };
 
   const handleDisconnect = async (serial: string) => {
-    setBusy(true);
-    try {
-      const res = await api.disconnectWifi(serial);
-      setFeedback({ ok: res.ok, text: res.message });
-      await onRefresh();
-    } finally {
-      setBusy(false);
-    }
+    const res = await api.disconnectWifi(serial);
+    setFeedback({ ok: res.ok, text: res.message });
+    await onRefresh();
   };
 
   const handleDeleteSaved = async (id: string) => {
@@ -299,10 +229,11 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
     }
   };
 
-  // Compute exact logical ppx (dp) dimensions matching real phone proportions
   const dpr = Math.max(1, (settings.density || 480) / 160);
   const logicalWidth = Math.max(260, Math.min(480, Math.round(settings.screenWidth / dpr)));
-  const logicalHeight = Math.round((logicalWidth * settings.screenHeight) / Math.max(1, settings.screenWidth));
+  const logicalHeight = Math.round(
+    (logicalWidth * settings.screenHeight) / Math.max(1, settings.screenWidth)
+  );
 
   const isLiveScrcpy = Boolean(
     activeDevice && activeDevice.mode !== 'demo' && activeDevice.online && settings.streamMode === 'scrcpy'
@@ -317,39 +248,49 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
       : `/api/devices/${encodeURIComponent(activeDevice.serial)}/screenshot?t=${screenNonce}`
     : '';
 
+  const firstRealIp = devices.find((d) => d.mode !== 'demo' && d.ip)?.ip || '192.168.3.78';
+
   return (
     <div className="space-y-5">
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-zinc-200">
         <div>
           <div className="text-[11px] font-mono uppercase tracking-widest text-zinc-400">
-            DEVICES // USB & WI-FI ADB · LIVE H.264 STREAM
+            DEVICES // USB · WI-FI · QR CODE PAIRING
           </div>
           <h1 className="text-2xl font-semibold tracking-tight text-zinc-950 mt-1">
             设备连通中心
           </h1>
           <p className="text-sm text-zinc-500 mt-1">
-            支持已信任指纹设备一键免配对重连、单机独立分辨率设置与真实 ppx 比例实时流预览。
+            支持扫码极速配对、6 位配对码、Wi-Fi 直连与 USB 数据线；已添加设备离线后可一键免配对重连。
           </p>
         </div>
+
         <div className="flex items-center gap-2">
+          <button
+            onClick={() => setWizardOpen(true)}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            新增测试设备
+          </button>
           <button
             onClick={() => onRefresh()}
             className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md border border-zinc-300 bg-white text-xs font-medium text-zinc-800 hover:border-zinc-950 transition-colors"
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            刷新设备列表
+            刷新状态
           </button>
         </div>
       </div>
 
       {/* ADB Status + Feedback */}
       <div className="bg-white border border-zinc-200 rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-md bg-zinc-100 border border-zinc-200 flex items-center justify-center">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-8 h-8 rounded-md bg-zinc-100 border border-zinc-200 flex items-center justify-center shrink-0">
             <Terminal className="w-4 h-4 text-zinc-800" />
           </div>
-          <div className="text-xs text-zinc-600">
+          <div className="text-xs text-zinc-600 truncate">
             <span className="font-medium text-zinc-950">ADB 状态：</span>
             <span className="font-mono">{adbInstalled ? adbVersion || 'READY' : '未安装'}</span>
             {feedback && (
@@ -360,7 +301,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
           </div>
         </div>
         <span
-          className={`text-[10px] font-mono px-2 py-0.5 rounded ${
+          className={`text-[10px] font-mono px-2 py-0.5 rounded shrink-0 ${
             adbInstalled ? 'bg-zinc-950 text-white' : 'bg-zinc-100 text-zinc-600 border border-zinc-300'
           }`}
         >
@@ -369,264 +310,126 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        {/* Left: Connection & Device List */}
-        <div className="xl:col-span-6 space-y-5">
-          {/* Connection Panel */}
-          <div className="bg-white border border-zinc-200 rounded-lg overflow-hidden">
-            <div className="flex border-b border-zinc-200 bg-zinc-50">
-              {[
-                { id: 'wifi', label: 'Wi-Fi 连接', icon: Wifi },
-                { id: 'pair', label: '首次无线配对', icon: Link2 },
-                { id: 'usb', label: 'USB 直连指南', icon: Usb },
-              ].map((t) => {
-                const Icon = t.icon;
-                const active = connectTab === t.id;
-                return (
-                  <button
-                    key={t.id}
-                    onClick={() => setConnectTab(t.id as any)}
-                    className={`flex-1 flex items-center justify-center gap-2 py-3 text-xs font-medium border-b-2 transition-colors ${
-                      active
-                        ? 'border-zinc-950 bg-white text-zinc-950'
-                        : 'border-transparent text-zinc-500 hover:text-zinc-900'
-                    }`}
-                  >
-                    <Icon className="w-3.5 h-3.5" />
-                    {t.label}
-                  </button>
-                );
-              })}
+        {/* Left: Clean Device Roster */}
+        <div className="xl:col-span-6 bg-white border border-zinc-200 rounded-lg p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-950">已添加设备</h2>
+              <p className="text-[11px] text-zinc-400 mt-0.5">
+                点击设备「设为目标」在右侧实时投屏调试；离线设备可直接点「一键重连」
+              </p>
             </div>
+            <span className="text-[11px] font-mono text-zinc-400">{devices.length} DEVICES</span>
+          </div>
 
-            <div className="p-4">
-              {connectTab === 'wifi' && (
-                <form onSubmit={handleWifiConnect} className="space-y-3">
-                  <div className="text-xs text-zinc-500">
-                    已配对过指纹的手机无需二次配对，直接点击顶部<strong>「一键重连已信任设备」</strong>自动发现端口，或手动填入 IP 与端口连接。
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                    <div>
-                      <label className="block text-[11px] font-medium text-zinc-600 mb-1">手机 IP</label>
-                      <input
-                        type="text"
-                        value={wifiIp}
-                        onChange={(e) => setWifiIp(e.target.value)}
-                        placeholder="192.168.3.78"
-                        className="w-full px-2.5 py-1.5 text-xs font-mono border border-zinc-300 rounded focus:outline-none focus:border-zinc-950"
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-zinc-600 mb-1">端口</label>
-                      <input
-                        type="number"
-                        value={wifiPort}
-                        onChange={(e) => setWifiPort(e.target.value)}
-                        placeholder="5555"
-                        className="w-full px-2.5 py-1.5 text-xs font-mono border border-zinc-300 rounded focus:outline-none focus:border-zinc-950"
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-zinc-600 mb-1">备注名</label>
-                      <input
-                        type="text"
-                        value={wifiName}
-                        onChange={(e) => setWifiName(e.target.value)}
-                        placeholder="iQOO Z9"
-                        className="w-full px-2.5 py-1.5 text-xs border border-zinc-300 rounded focus:outline-none focus:border-zinc-950"
-                      />
-                    </div>
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={busy}
-                    className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
-                  >
-                    <Wifi className="w-3.5 h-3.5" />
-                    {busy ? '连接中...' : '手动连接并保存'}
-                  </button>
-                </form>
-              )}
-
-              {connectTab === 'pair' && (
-                <form onSubmit={handleWifiPair} className="space-y-3">
-                  <div className="text-xs text-zinc-500">
-                    仅新手机首次建立指纹信任时需要配对一次；之后在手机「无线调试」中开启即可免配对重连。
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                    <div>
-                      <label className="block text-[11px] font-medium text-zinc-600 mb-1">IP 地址</label>
-                      <input
-                        type="text"
-                        value={pairIp}
-                        onChange={(e) => setPairIp(e.target.value)}
-                        className="w-full px-2.5 py-1.5 text-xs font-mono border border-zinc-300 rounded focus:outline-none focus:border-zinc-950"
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-zinc-600 mb-1">配对端口</label>
-                      <input
-                        type="number"
-                        value={pairPort}
-                        onChange={(e) => setPairPort(e.target.value)}
-                        placeholder="37145"
-                        className="w-full px-2.5 py-1.5 text-xs font-mono border border-zinc-300 rounded focus:outline-none focus:border-zinc-950"
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-zinc-600 mb-1">6 位配对码</label>
-                      <input
-                        type="text"
-                        value={pairCode}
-                        onChange={(e) => setPairCode(e.target.value)}
-                        placeholder="123456"
-                        className="w-full px-2.5 py-1.5 text-xs font-mono border border-zinc-300 rounded focus:outline-none focus:border-zinc-950"
-                        required
-                      />
-                    </div>
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={busy}
-                    className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
-                  >
-                    <Link2 className="w-3.5 h-3.5" />
-                    {busy ? '配对中...' : '发起首次配对'}
-                  </button>
-                </form>
-              )}
-
-              {connectTab === 'usb' && (
-                <div className="space-y-2 text-xs text-zinc-600 leading-relaxed">
-                  <p>1. 手机「关于手机 → 版本信息」连点软件版本号 7 次开启开发者模式。</p>
-                  <p>2. 开发者选项开启 <strong>USB 调试</strong> 与 <strong>USB 模拟点击 / 禁止权限监控</strong>。</p>
-                  <p>3. 插线授权后点「刷新列表」，可点 <strong>「转无线 5555」</strong> 后拔线运行。</p>
-                </div>
-              )}
-
-              {feedback && (
+          <div className="space-y-2.5">
+            {devices.map((d) => {
+              const selected = activeDevice?.serial === d.serial;
+              return (
                 <div
-                  className={`mt-3 px-3 py-2 rounded text-xs font-mono border ${
-                    feedback.ok
-                      ? 'bg-zinc-950 text-white border-zinc-950'
-                      : 'bg-zinc-100 text-zinc-900 border-zinc-400'
+                  key={d.id}
+                  className={`p-4 rounded-lg border transition-colors ${
+                    selected ? 'border-zinc-950 bg-zinc-50' : 'border-zinc-200 hover:border-zinc-400'
                   }`}
                 >
-                  {feedback.text}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Device Roster */}
-          <div className="bg-white border border-zinc-200 rounded-lg p-4">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="text-sm font-semibold text-zinc-950">设备列表</h2>
-              <span className="text-[11px] font-mono text-zinc-400">{devices.length} DEVICES</span>
-            </div>
-            <div className="space-y-2.5">
-              {devices.map((d) => {
-                const selected = activeDevice?.serial === d.serial;
-                return (
-                  <div
-                    key={d.id}
-                    className={`p-3.5 rounded-lg border transition-colors ${
-                      selected ? 'border-zinc-950 bg-zinc-50' : 'border-zinc-200 hover:border-zinc-400'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-start gap-2.5 min-w-0">
-                        <div className="w-8 h-8 rounded bg-zinc-100 border border-zinc-200 flex items-center justify-center shrink-0">
-                          {d.mode === 'wifi' ? (
-                            <Wifi className="w-4 h-4 text-zinc-700" />
-                          ) : d.mode === 'usb' ? (
-                            <Usb className="w-4 h-4 text-zinc-700" />
-                          ) : (
-                            <Smartphone className="w-4 h-4 text-zinc-700" />
-                          )}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="text-sm font-semibold text-zinc-950">{d.name}</span>
-                            <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-600 border border-zinc-200">
-                              {d.mode}
-                            </span>
-                            <span
-                              className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
-                                d.online ? 'bg-zinc-900 text-white' : 'bg-zinc-200 text-zinc-600'
-                              }`}
-                            >
-                              {d.online ? 'ONLINE' : d.state.toUpperCase()}
-                            </span>
-                          </div>
-                          <div className="text-[11px] font-mono text-zinc-500 mt-0.5 break-all">{d.serial}</div>
-                        </div>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-3 min-w-0">
+                      <div className="w-9 h-9 rounded-md bg-zinc-100 border border-zinc-200 flex items-center justify-center shrink-0">
+                        {d.mode === 'wifi' ? (
+                          <Wifi className="w-4 h-4 text-zinc-700" />
+                        ) : d.mode === 'usb' ? (
+                          <Usb className="w-4 h-4 text-zinc-700" />
+                        ) : (
+                          <Smartphone className="w-4 h-4 text-zinc-700" />
+                        )}
                       </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {d.mode !== 'demo' && !d.online && (
-                          <button
-                            onClick={() => handleReconnectDevice(d)}
-                            disabled={reconnectingId === d.id}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-zinc-950 text-xs font-medium text-zinc-950 hover:bg-zinc-950 hover:text-white disabled:opacity-50 transition-colors"
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-sm font-semibold text-zinc-950">{d.name}</span>
+                          <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-600 border border-zinc-200">
+                            {d.mode}
+                          </span>
+                          <span
+                            className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                              d.online ? 'bg-zinc-900 text-white' : 'bg-zinc-200 text-zinc-600'
+                            }`}
                           >
-                            <Fingerprint className="w-3 h-3" />
-                            {reconnectingId === d.id ? '重连中...' : '一键重连'}
-                          </button>
-                        )}
-                        <button
-                          onClick={() => onSelectDevice(d)}
-                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition-colors ${
-                            selected
-                              ? 'bg-zinc-950 text-white'
-                              : 'border border-zinc-300 text-zinc-700 hover:border-zinc-950'
-                          }`}
-                        >
-                          {selected && <Check className="w-3 h-3" />}
-                          {selected ? '当前目标' : '设为目标'}
-                        </button>
-
-                        {d.mode === 'usb' && d.online && (
-                          <button
-                            onClick={() => handleTcpip(d.serial)}
-                            className="px-2 py-1 rounded border border-zinc-300 text-xs text-zinc-700 hover:border-zinc-950"
-                          >
-                            转无线
-                          </button>
-                        )}
-                        {d.mode === 'wifi' && d.online && (
-                          <button
-                            onClick={() => handleDisconnect(d.serial)}
-                            title="断开连接"
-                            className="p-1 rounded border border-zinc-200 text-zinc-500 hover:text-zinc-950"
-                          >
-                            <Unlink className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                        {d.mode !== 'demo' && !d.isEphemeral && (
-                          <button
-                            onClick={() => handleDeleteSaved(d.id)}
-                            title="删除记录"
-                            className="p-1 rounded border border-zinc-200 text-zinc-500 hover:text-zinc-950"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
+                            {d.online ? 'ONLINE' : d.state.toUpperCase()}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono text-zinc-500 mt-0.5 break-all">
+                          {d.serial}
+                        </div>
                       </div>
                     </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {d.mode !== 'demo' && !d.online && (
+                        <button
+                          onClick={() => handleReconnectDevice(d)}
+                          disabled={reconnectingId === d.id}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-zinc-950 text-xs font-medium text-zinc-950 hover:bg-zinc-950 hover:text-white disabled:opacity-50 transition-colors"
+                        >
+                          <Fingerprint className="w-3 h-3" />
+                          {reconnectingId === d.id ? '重连中...' : '一键重连'}
+                        </button>
+                      )}
+                      <button
+                        onClick={() => onSelectDevice(d)}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium transition-colors ${
+                          selected
+                            ? 'bg-zinc-950 text-white'
+                            : 'border border-zinc-300 text-zinc-700 hover:border-zinc-950'
+                        }`}
+                      >
+                        {selected && <Check className="w-3 h-3" />}
+                        {selected ? '当前目标' : '设为目标'}
+                      </button>
+
+                      {d.mode === 'usb' && d.online && (
+                        <button
+                          onClick={() => handleTcpip(d.serial)}
+                          className="px-2 py-1.5 rounded border border-zinc-300 text-xs text-zinc-700 hover:border-zinc-950"
+                        >
+                          转无线
+                        </button>
+                      )}
+                      {d.mode === 'wifi' && d.online && (
+                        <button
+                          onClick={() => handleDisconnect(d.serial)}
+                          title="断开连接"
+                          className="p-1.5 rounded border border-zinc-200 text-zinc-500 hover:text-zinc-950"
+                        >
+                          <Unlink className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {d.mode !== 'demo' && !d.isEphemeral && (
+                        <button
+                          onClick={() => handleDeleteSaved(d.id)}
+                          title="删除设备"
+                          className="p-1.5 rounded border border-zinc-200 text-zinc-500 hover:text-zinc-950"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
-                );
-              })}
-            </div>
+                </div>
+              );
+            })}
           </div>
+
+          <button
+            onClick={() => setWizardOpen(true)}
+            className="w-full py-3.5 rounded-lg border border-dashed border-zinc-300 hover:border-zinc-950 text-xs font-medium text-zinc-600 hover:text-zinc-950 flex items-center justify-center gap-2 transition-colors"
+          >
+            <QrCode className="w-4 h-4" />
+            新增测试设备（支持扫码配对 / 配对码 / Wi-Fi / USB）
+          </button>
         </div>
 
         {/* Right: Unobstructed Phone Preview (Exact Logical ppx Proportions) + Collapsible Settings */}
         <div className="xl:col-span-6 bg-white border border-zinc-200 rounded-lg p-5 flex flex-col">
-          {/* Preview Header */}
           <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-zinc-100">
             <div>
               <div className="flex items-center gap-2">
@@ -646,17 +449,14 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5">
-              {/* Size Mode Toggle */}
               <button
                 onClick={() => setSizeMode((m) => (m === 'ppx' ? 'fit' : 'ppx'))}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-zinc-200 text-[11px] font-mono text-zinc-700 hover:border-zinc-950"
-                title="切换 1:1 逻辑 ppx 尺寸 / 适应窗口高度"
               >
                 <Maximize2 className="w-3 h-3" />
                 {sizeMode === 'ppx' ? `1:1 (${logicalWidth}ppx)` : '适应窗口'}
               </button>
 
-              {/* Collapsible Settings Toggle */}
               <button
                 onClick={() => setShowSettingsPanel((v) => !v)}
                 className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded border text-[11px] font-medium transition-colors ${
@@ -681,14 +481,13 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
               <button
                 onClick={() => setScreenNonce(Date.now())}
                 className="p-1.5 rounded border border-zinc-200 text-zinc-600 hover:text-zinc-950 hover:border-zinc-950"
-                title="重连实时流 / 刷新截屏"
+                title="重连实时流"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
               </button>
             </div>
           </div>
 
-          {/* Collapsible Settings Drawer (Hidden by default so it NEVER blocks the phone) */}
           {activeDevice && showSettingsPanel && (
             <div className="mt-3 p-3.5 rounded-lg border border-zinc-200 bg-zinc-50 space-y-3">
               <div className="flex items-center justify-between">
@@ -837,7 +636,6 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
             </div>
           )}
 
-          {/* Phone Screen Canvas */}
           {activeDevice ? (
             <div className="mt-4 flex flex-col items-center">
               <div className="w-full flex items-center justify-center bg-zinc-100 rounded-lg border border-zinc-200 p-4 overflow-auto">
@@ -861,7 +659,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                       <Wifi className="w-7 h-7 text-zinc-500" />
                       <div className="text-sm font-medium text-white">设备当前已离线</div>
                       <div className="text-[11px] text-zinc-400 leading-relaxed">
-                        已配对过指纹的手机无需二次配对，请确认手机已开启「无线调试」后直接点击下方重连
+                        请确认手机已开启「无线调试」后直接点击下方重连（免二次配对）
                       </div>
                       <button
                         onClick={() => handleReconnectDevice(activeDevice)}
@@ -955,11 +753,23 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
             </div>
           ) : (
             <div className="py-24 text-center text-xs text-zinc-400">
-              请先在左侧选择一台设备
+              请先在左侧选择一台设备或点击「新增测试设备」
             </div>
           )}
         </div>
       </div>
+
+      <AddDeviceWizard
+        open={wizardOpen}
+        defaultIp={firstRealIp}
+        onClose={() => setWizardOpen(false)}
+        onDeviceAdded={async (added) => {
+          await onRefresh();
+          onSelectDevice({ ...added, online: true, state: 'device' });
+          setFeedback({ ok: true, text: `已成功添加测试机：${added.name}` });
+          setScreenNonce(Date.now());
+        }}
+      />
     </div>
   );
 };

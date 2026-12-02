@@ -27,6 +27,21 @@ export interface DeviceItem {
   isEphemeral?: boolean;
 }
 
+export interface ConnectedDeviceInfo {
+  serial: string;
+  model: string;
+  brand?: string;
+  displayName: string;
+  androidVersion?: string;
+  screenWidth: number;
+  screenHeight: number;
+  density: number;
+  mode: 'usb' | 'wifi';
+  ip?: string;
+  port?: number | null;
+  mdnsInstance?: string;
+}
+
 export interface DeviceDisplaySettings {
   screenWidth: number;
   screenHeight: number;

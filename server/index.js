@@ -11,6 +11,8 @@ const yaml = require('js-yaml');
 const { spawn } = require('child_process');
 const http = require('http');
 const https = require('https');
+const crypto = require('crypto');
+const QRCode = require('qrcode');
 const { WebSocketServer } = require('ws');
 const { readStore, writeStore } = require('./store');
 const adb = require('./adb');
@@ -36,6 +38,7 @@ app.use(express.json({ limit: '50mb' }));
 const activeRuns = new Map();
 const activeRunControls = new Map(); // runId -> { stop: () => void, pause: () => void, resume: () => void }
 const activeStreams = new Map(); // serial -> { cleanup: () => void }
+const qrSessions = new Map(); // sessionId -> { ... }
 const demoState = { lastAction: '就绪 · 等待指令', lastX: null, lastY: null };
 
 function cleanupAllStreams() {
@@ -428,33 +431,280 @@ app.post('/api/devices/reconnect-trusted', async (_req, res) => {
 });
 
 app.post('/api/devices/connect', async (req, res) => {
-  const { ip, port = 5555, name, save = true } = req.body || {};
+  const { ip, port = 5555, name, save = false } = req.body || {};
   const result = await adb.connectWifi(ip, port);
-  if (save && ip) {
-    const store = readStore();
-    const serial = `${String(ip).trim()}:${Number(port) || 5555}`;
-    const exists = store.savedDevices.find((d) => d.serial === serial);
-    if (!exists) {
-      store.savedDevices.push({
-        id: `wifi-${Date.now()}`,
-        name: name?.trim() || `Wi-Fi 测试机 (${ip})`,
-        serial,
-        mode: 'wifi',
-        ip: String(ip).trim(),
-        port: Number(port) || 5555,
-        note: '通过局域网无线 ADB 添加',
-        createdAt: new Date().toISOString(),
+  let deviceInfo = null;
+  if (result.ok && result.target) {
+    deviceInfo = await adb.getDeviceInfo(result.target);
+    const mdns = await adb.listMdnsServices();
+    const matched = (mdns.services || []).find(
+      (s) => s.isConnectable && (s.endpoint === result.target || s.ip === String(ip).trim())
+    );
+    deviceInfo.ip = String(ip).trim();
+    deviceInfo.port = Number(port) || 5555;
+    deviceInfo.mode = 'wifi';
+    deviceInfo.mdnsInstance = matched?.instance || '';
+    if (save) {
+      saveConfirmedDeviceToStore({
+        ...deviceInfo,
+        name: name?.trim() || deviceInfo.displayName,
       });
-      writeStore(store);
     }
   }
-  res.json(result);
+  res.json({ ...result, device: deviceInfo });
 });
 
 app.post('/api/devices/pair', async (req, res) => {
   const { ip, port, pairingCode } = req.body || {};
   const result = await adb.pairWifi(ip, port, pairingCode);
-  res.json(result);
+  if (!result.ok) {
+    return res.json({ ...result, autoConnected: false, device: null });
+  }
+
+  // Pairing succeeded! Now automatically discover the connection port via mDNS and connect!
+  let autoConnected = false;
+  let deviceInfo = null;
+  const cleanIp = String(ip || '').trim();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await new Promise((r) => setTimeout(r, 900));
+    const mdns = await adb.listMdnsServices();
+    const connectable = (mdns.services || []).filter((s) => s.isConnectable);
+    const target = connectable.find((s) => s.ip === cleanIp) || (connectable.length === 1 ? connectable[0] : null);
+    if (target) {
+      const conn = await adb.connectWifi(target.ip, target.port);
+      if (conn.ok) {
+        autoConnected = true;
+        deviceInfo = await adb.getDeviceInfo(target.endpoint);
+        deviceInfo.ip = target.ip;
+        deviceInfo.port = target.port;
+        deviceInfo.mode = 'wifi';
+        deviceInfo.mdnsInstance = target.instance;
+        break;
+      }
+    }
+  }
+
+  res.json({
+    ...result,
+    autoConnected,
+    device: deviceInfo,
+    message: autoConnected
+      ? `配对并自动连接成功：${deviceInfo.displayName} (${deviceInfo.serial})`
+      : '配对成功！但未自动扫描到连接端口，请填写手机「无线调试」主界面上方的连接端口完成连接。',
+  });
+});
+
+function saveConfirmedDeviceToStore(device) {
+  const store = readStore();
+  if (!store.savedDevices) store.savedDevices = [];
+  if (!store.deviceSettings) store.deviceSettings = {};
+
+  const existing = store.savedDevices.find(
+    (d) =>
+      d.serial === device.serial ||
+      (device.mdnsInstance && d.mdnsInstance && d.mdnsInstance === device.mdnsInstance) ||
+      (device.ip && d.ip && d.ip === device.ip && d.mode === 'wifi')
+  );
+
+  let record;
+  if (existing) {
+    existing.name = device.name || existing.name;
+    existing.serial = device.serial;
+    existing.mode = device.mode || existing.mode;
+    existing.ip = device.ip || existing.ip;
+    existing.port = device.port ?? existing.port;
+    existing.mdnsInstance = device.mdnsInstance || existing.mdnsInstance;
+    record = existing;
+  } else {
+    record = {
+      id: `dev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: device.name || device.displayName || device.serial,
+      serial: device.serial,
+      mode: device.mode || 'wifi',
+      ip: device.ip || '',
+      port: device.port ?? null,
+      mdnsInstance: device.mdnsInstance || '',
+      note: '通过新增设备向导添加，离线后可一键免配对重连',
+      createdAt: new Date().toISOString(),
+    };
+    store.savedDevices.unshift(record);
+  }
+
+  if (device.screenWidth && device.screenHeight) {
+    const prevSettings = findReusableDeviceSettings(store, device.serial) || {};
+    store.deviceSettings[device.serial] = {
+      streamWidth: 480,
+      streamFps: 30,
+      streamBitrate: 2000000,
+      streamMode: 'scrcpy',
+      ...prevSettings,
+      screenWidth: device.screenWidth,
+      screenHeight: device.screenHeight,
+      density: device.density || prevSettings.density || 480,
+    };
+  }
+
+  writeStore(store);
+  return record;
+}
+
+app.post('/api/devices/confirm-add', async (req, res) => {
+  const payload = req.body || {};
+  if (!payload.serial) return res.status(400).json({ ok: false, message: '缺少设备序列号' });
+  const record = saveConfirmedDeviceToStore(payload);
+  res.json({ ok: true, device: record });
+});
+
+app.get('/api/devices/usb-scan', async (_req, res) => {
+  const live = await adb.listLiveDevices();
+  const usbList = (live.devices || []).filter((d) => d.mode === 'usb' && d.state === 'device');
+  const enriched = [];
+  for (const d of usbList) {
+    const info = await adb.getDeviceInfo(d.serial);
+    enriched.push({ ...info, mode: 'usb' });
+  }
+  res.json({ ok: true, devices: enriched });
+});
+
+// ==================== QR CODE WIRELESS PAIRING WIZARD ====================
+app.post('/api/devices/qr-session/start', async (_req, res) => {
+  const id = `qr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const serviceName = `studio-${crypto.randomBytes(4).toString('hex')}`;
+  const password = crypto.randomBytes(5).toString('hex');
+  // Official Android 11+ Wireless Debugging QR payload format
+  const qrPayload = `WIFI:T:ADB;S:${serviceName};P:${password};;`;
+  const qrSvg = await QRCode.toString(qrPayload, {
+    type: 'svg',
+    margin: 1,
+    width: 220,
+    color: { dark: '#09090b', light: '#ffffff' },
+  });
+
+  // Snapshot existing pairing services so we detect the newly scanned phone
+  const initialMdns = await adb.listMdnsServices();
+  const existingPairEndpoints = new Set(
+    (initialMdns.services || []).filter((s) => s.isPairing).map((s) => s.endpoint)
+  );
+
+  const session = {
+    id,
+    serviceName,
+    password,
+    qrPayload,
+    qrSvg,
+    phase: 'waiting_scan', // waiting_scan | pairing | connecting | ready | error | expired
+    message: '请用手机打开「无线调试 → 使用二维码配对设备」扫描此二维码',
+    device: null,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 90000,
+    cancelled: false,
+  };
+  qrSessions.set(id, session);
+
+  // Background polling loop
+  (async () => {
+    try {
+      while (!session.cancelled && Date.now() < session.expiresAt) {
+        await new Promise((r) => setTimeout(r, 1200));
+        if (session.cancelled) return;
+
+        const mdns = await adb.listMdnsServices();
+        const pairingList = (mdns.services || []).filter((s) => s.isPairing);
+        const targetPair =
+          pairingList.find((s) => s.instance === serviceName) ||
+          pairingList.find((s) => !existingPairEndpoints.has(s.endpoint)) ||
+          pairingList[0];
+
+        if (!targetPair) continue;
+
+        session.phase = 'pairing';
+        session.message = `已检测到手机扫码 (${targetPair.endpoint})，正在自动完成配对...`;
+
+        const pairRes = await adb.pairWifi(targetPair.ip, targetPair.port, password);
+        if (session.cancelled) return;
+        if (!pairRes.ok) {
+          session.phase = 'error';
+          session.message = pairRes.message || '扫码配对失败，请刷新二维码重试';
+          return;
+        }
+
+        session.phase = 'connecting';
+        session.message = '配对成功！正在自动发现连接端口并建立连接...';
+
+        let connectedDevice = null;
+        for (let attempt = 0; attempt < 8 && !session.cancelled; attempt++) {
+          await new Promise((r) => setTimeout(r, 900));
+          const m2 = await adb.listMdnsServices();
+          const connList = (m2.services || []).filter((s) => s.isConnectable);
+          const targetConn =
+            connList.find((s) => s.ip === targetPair.ip) ||
+            (connList.length === 1 ? connList[0] : null);
+          if (targetConn) {
+            const connRes = await adb.connectWifi(targetConn.ip, targetConn.port);
+            if (connRes.ok) {
+              const info = await adb.getDeviceInfo(targetConn.endpoint);
+              connectedDevice = {
+                ...info,
+                ip: targetConn.ip,
+                port: targetConn.port,
+                mode: 'wifi',
+                mdnsInstance: targetConn.instance,
+              };
+              break;
+            }
+          }
+        }
+
+        if (session.cancelled) return;
+        if (connectedDevice) {
+          session.phase = 'ready';
+          session.device = connectedDevice;
+          session.message = `连接成功！已识别设备 ${connectedDevice.displayName}`;
+          return;
+        } else {
+          session.phase = 'error';
+          session.message = '配对已完成，但未能自动发现连接端口（可能局域网拦截了 mDNS），请切到「Wi-Fi 直连」填入主界面 IP 和端口即可。';
+          return;
+        }
+      }
+
+      if (!session.cancelled && session.phase === 'waiting_scan') {
+        session.phase = 'expired';
+        session.message = '二维码已过期，请点击刷新重新生成';
+      }
+    } catch (err) {
+      session.phase = 'error';
+      session.message = `扫码配对异常: ${err.message}`;
+    }
+  })();
+
+  res.json({
+    id: session.id,
+    qrSvg: session.qrSvg,
+    phase: session.phase,
+    message: session.message,
+    expiresAt: session.expiresAt,
+  });
+});
+
+app.get('/api/devices/qr-session/:id', (req, res) => {
+  const session = qrSessions.get(req.params.id);
+  if (!session) return res.status(404).json({ error: 'QR session not found' });
+  res.json({
+    id: session.id,
+    phase: session.phase,
+    message: session.message,
+    device: session.device,
+  });
+});
+
+app.delete('/api/devices/qr-session/:id', (req, res) => {
+  const session = qrSessions.get(req.params.id);
+  if (session) {
+    session.cancelled = true;
+    qrSessions.delete(req.params.id);
+  }
+  res.json({ ok: true });
 });
 
 app.post('/api/devices/disconnect', async (req, res) => {

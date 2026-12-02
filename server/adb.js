@@ -330,6 +330,7 @@ async function listMdnsServices() {
         ip,
         port: Number(portStr) || 0,
         isConnectable: serviceType.includes('_adb-tls-connect'),
+        isPairing: serviceType.includes('_adb-tls-pairing'),
       });
     }
   }
@@ -371,6 +372,28 @@ async function runShellCommand(serial, shellCmd) {
   return runAdb(['-s', String(serial), 'shell', String(shellCmd || '')], { timeout: 12000 });
 }
 
+async function getDeviceInfo(serial) {
+  const [size, modelRes, brandRes, verRes] = await Promise.all([
+    getScreenSize(serial),
+    runAdb(['-s', String(serial), 'shell', 'getprop', 'ro.product.model'], { timeout: 4000 }),
+    runAdb(['-s', String(serial), 'shell', 'getprop', 'ro.product.brand'], { timeout: 4000 }),
+    runAdb(['-s', String(serial), 'shell', 'getprop', 'ro.build.version.release'], { timeout: 4000 }),
+  ]);
+  const model = (modelRes.stdout || '').trim() || 'Android Device';
+  const brand = (brandRes.stdout || '').trim();
+  const androidVersion = (verRes.stdout || '').trim();
+  return {
+    serial: String(serial),
+    model,
+    brand,
+    displayName: brand && !model.toLowerCase().includes(brand.toLowerCase()) ? `${brand} ${model}` : model,
+    androidVersion,
+    screenWidth: size.width,
+    screenHeight: size.height,
+    density: size.density,
+  };
+}
+
 module.exports = {
   ADB_BIN,
   checkAdbInstalled,
@@ -384,5 +407,6 @@ module.exports = {
   performDeviceAction,
   runShellCommand,
   getScreenSize,
+  getDeviceInfo,
   generateDemoScreenSvg,
 };
