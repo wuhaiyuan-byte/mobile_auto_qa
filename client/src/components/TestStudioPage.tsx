@@ -91,18 +91,23 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
   const isPaused = currentRun?.status === 'paused';
   const isActive = isRunning || isPaused;
 
+  const [settingsReadySerial, setSettingsReadySerial] = useState<string | null>(null);
+
   useEffect(() => {
     if (!activeDevice) return;
     let cancelled = false;
+    setSettingsReadySerial(null);
     api
       .getDeviceSettings(activeDevice.serial)
       .then((res) => {
         if (!cancelled) {
           setDeviceSettings(res);
-          setScreenNonce(Date.now());
+          setSettingsReadySerial(activeDevice.serial);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setSettingsReadySerial(activeDevice.serial);
+      });
     return () => {
       cancelled = true;
     };
@@ -602,7 +607,9 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                         }}
                         className="rounded-[22px] border-[5px] border-zinc-900 bg-zinc-950 overflow-hidden shadow-sm shrink-0 flex items-center justify-center"
                       >
-                        {activeDevice.mode !== 'demo' && deviceSettings.streamMode === 'scrcpy' ? (
+                        {settingsReadySerial === activeDevice.serial &&
+                        activeDevice.mode !== 'demo' &&
+                        deviceSettings.streamMode === 'scrcpy' ? (
                           <ScrcpyPlayer
                             key={activeDevice.serial}
                             serial={activeDevice.serial}

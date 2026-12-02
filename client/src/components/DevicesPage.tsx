@@ -75,8 +75,9 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   const [detectingRes, setDetectingRes] = useState(false);
   const [settingsSavedHint, setSettingsSavedHint] = useState(false);
   const [showSettingsPanel, setShowSettingsPanel] = useState(false);
-  // Default 'fit' so the entire phone screen + controls fit cleanly in one viewport
   const [sizeMode, setSizeMode] = useState<'ppx' | 'fit'>('fit');
+  const [settingsReadySerial, setSettingsReadySerial] = useState<string | null>(null);
+  const [tempMjpegFallback, setTempMjpegFallback] = useState(false);
 
   const dragStartRef = useRef<{ x: number; y: number; clientX: number; clientY: number } | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -90,20 +91,19 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   useEffect(() => {
     if (!activeDevice) return;
     let cancelled = false;
-    // Immediately set expected default mode before async settings fetch resolves
-    setSettings((prev) => ({
-      ...prev,
-      streamMode: activeDevice.mode === 'demo' ? 'snapshot' : 'scrcpy',
-    }));
+    setTempMjpegFallback(false);
+    setSettingsReadySerial(null);
     api
       .getDeviceSettings(activeDevice.serial)
       .then((res) => {
         if (!cancelled) {
           setSettings(res);
-          setScreenNonce(Date.now());
+          setSettingsReadySerial(activeDevice.serial);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setSettingsReadySerial(activeDevice.serial);
+      });
     return () => {
       cancelled = true;
     };
@@ -256,11 +256,13 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
     (logicalWidth * settings.screenHeight) / Math.max(1, settings.screenWidth)
   );
 
+  const settingsReady = Boolean(activeDevice && settingsReadySerial === activeDevice.serial);
+  const effectiveMode = tempMjpegFallback ? 'mjpeg' : settings.streamMode;
   const isLiveScrcpy = Boolean(
-    activeDevice && activeDevice.mode !== 'demo' && activeDevice.online && settings.streamMode === 'scrcpy'
+    settingsReady && activeDevice && activeDevice.mode !== 'demo' && activeDevice.online && effectiveMode === 'scrcpy'
   );
   const isLiveMjpeg = Boolean(
-    activeDevice && activeDevice.mode !== 'demo' && activeDevice.online && settings.streamMode === 'mjpeg'
+    settingsReady && activeDevice && activeDevice.mode !== 'demo' && activeDevice.online && effectiveMode === 'mjpeg'
   );
 
   const previewSrc = activeDevice
@@ -529,7 +531,10 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
               </button>
 
               <button
-                onClick={() => setScreenNonce(Date.now())}
+                onClick={() => {
+                  setTempMjpegFallback(false);
+                  setScreenNonce(Date.now());
+                }}
                 className="p-1.5 rounded border border-zinc-200 text-zinc-600 hover:text-zinc-950 hover:border-zinc-950"
                 title="重连实时流"
               >
@@ -548,9 +553,12 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                   <div className="inline-flex rounded border border-zinc-300 bg-white p-0.5">
                     <button
                       type="button"
-                      onClick={() => handleSaveSettings({ ...settings, streamMode: 'scrcpy' })}
+                      onClick={() => {
+                        setTempMjpegFallback(false);
+                        handleSaveSettings({ ...settings, streamMode: 'scrcpy' });
+                      }}
                       className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono ${
-                        settings.streamMode === 'scrcpy'
+                        effectiveMode === 'scrcpy'
                           ? 'bg-zinc-950 text-white'
                           : 'text-zinc-500 hover:text-zinc-900'
                       }`}
@@ -560,9 +568,12 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleSaveSettings({ ...settings, streamMode: 'mjpeg' })}
+                      onClick={() => {
+                        setTempMjpegFallback(false);
+                        handleSaveSettings({ ...settings, streamMode: 'mjpeg' });
+                      }}
                       className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono ${
-                        settings.streamMode === 'mjpeg'
+                        effectiveMode === 'mjpeg'
                           ? 'bg-zinc-950 text-white'
                           : 'text-zinc-500 hover:text-zinc-900'
                       }`}
@@ -571,9 +582,12 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleSaveSettings({ ...settings, streamMode: 'snapshot' })}
+                      onClick={() => {
+                        setTempMjpegFallback(false);
+                        handleSaveSettings({ ...settings, streamMode: 'snapshot' });
+                      }}
                       className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono ${
-                        settings.streamMode === 'snapshot'
+                        effectiveMode === 'snapshot'
                           ? 'bg-zinc-950 text-white'
                           : 'text-zinc-500 hover:text-zinc-900'
                       }`}
@@ -747,7 +761,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                       }}
                       onFallback={(reason) => {
                         setLastTapInfo(reason);
-                        setSettings((s) => ({ ...s, streamMode: 'mjpeg' }));
+                        setTempMjpegFallback(true);
                       }}
                     />
                   ) : (
