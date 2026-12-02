@@ -604,6 +604,7 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                       >
                         {activeDevice.mode !== 'demo' && deviceSettings.streamMode === 'scrcpy' ? (
                           <ScrcpyPlayer
+                            key={activeDevice.serial}
                             serial={activeDevice.serial}
                             maxSize={Math.max(720, Math.round(deviceSettings.streamWidth * 2))}
                             fps={deviceSettings.streamFps || 30}

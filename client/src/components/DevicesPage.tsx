@@ -90,6 +90,11 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   useEffect(() => {
     if (!activeDevice) return;
     let cancelled = false;
+    // Immediately set expected default mode before async settings fetch resolves
+    setSettings((prev) => ({
+      ...prev,
+      streamMode: activeDevice.mode === 'demo' ? 'snapshot' : 'scrcpy',
+    }));
     api
       .getDeviceSettings(activeDevice.serial)
       .then((res) => {
@@ -717,6 +722,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                     </div>
                   ) : isLiveScrcpy ? (
                     <ScrcpyPlayer
+                      key={activeDevice.serial}
                       serial={activeDevice.serial}
                       maxSize={Math.max(720, Math.round(settings.streamWidth * 2))}
                       fps={settings.streamFps || 30}

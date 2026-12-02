@@ -93,7 +93,7 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
     ws = new WebSocket(wsUrl);
     ws.binaryType = 'arraybuffer';
 
-    // Anti-black-screen watchdog: if no real video frame decodes within 4.5s, auto-heal!
+    // Anti-black-screen watchdog: allow 8s for Wi-Fi cold-start before auto-healing
     const watchdogTimer = setTimeout(() => {
       if (destroyed || decoded) return;
       if (videoEl.videoWidth > 0) {
@@ -102,14 +102,12 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
         return;
       }
       if (internalRetry < 1) {
-        // Auto-retry once with a clean fresh scrcpy session + fresh IDR keyframe
         setForceFresh(true);
         setInternalRetry((n) => n + 1);
       } else {
-        // Seamless auto-fallback to MJPEG so user NEVER gets stuck on a black screen
-        onFallback('H.264 画面未出帧，已自动切换至 MJPEG 保障画面显示');
+        onFallback('H.264 画面长时间未出帧，已自动切换至 MJPEG 保障画面显示');
       }
-    }, 4500);
+    }, 8000);
 
     // Live-edge chase + keep playing
     const liveCatchupTimer = setInterval(() => {
@@ -168,7 +166,11 @@ export const ScrcpyPlayer: React.FC<ScrcpyPlayerProps> = ({
     };
 
     ws.onerror = () => {
-      if (!destroyed) {
+      if (destroyed) return;
+      if (internalRetry < 1) {
+        setForceFresh(true);
+        setInternalRetry((n) => n + 1);
+      } else {
         onFallback('WebSocket 极速流连接失败，已自动切回 MJPEG 模式');
       }
     };
