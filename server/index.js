@@ -18,7 +18,7 @@ const { readStore, writeStore } = require('./store');
 const adb = require('./adb');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
 const { runNativeLiveTest, normalizeChatEndpoint, postJsonIpv4 } = require('./visionRunner');
-const { isScrcpyAvailable, attachScrcpyWebSocket, cleanupAllScrcpy } = require('./scrcpyStream');
+const { isScrcpyAvailable, subscribeScrcpyH264, attachScrcpyWebSocket, cleanupAllScrcpy } = require('./scrcpyStream');
 
 // Global stability guards: never let EPIPE or unexpected async rejections crash the server
 process.on('uncaughtException', (err) => {
@@ -961,8 +961,8 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
     return res.status(400).json({ error: 'Demo device uses snapshot mode' });
   }
 
-  // HARD SINGLETON: immediately terminate any previous stream on this device
-  // so refreshing never leaks ffmpeg/screenrecord processes or saturates browser's 6-connection limit
+  // HARD SINGLETON: immediately terminate any previous MJPEG stream on this device
+  // so refreshing never leaks ffmpeg processes or saturates browser's 6-connection limit
   const prev = activeStreams.get(serial);
   if (prev) {
     try { prev.cleanup(); } catch {}
@@ -972,14 +972,14 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
   let closed = false;
   let adbProc = null;
   let ffProc = null;
+  let unsubscribeScrcpy = null;
   let restartTimer = null;
 
-  const cleanup = () => {
-    if (closed) return;
-    closed = true;
-    if (restartTimer) {
-      clearTimeout(restartTimer);
-      restartTimer = null;
+  const stopProcs = () => {
+    if (unsubscribeScrcpy) {
+      const unsub = unsubscribeScrcpy;
+      unsubscribeScrcpy = null;
+      try { unsub(); } catch {}
     }
     if (adbProc) {
       try { adbProc.stdout?.unpipe(); } catch {}
@@ -991,6 +991,16 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
       try { ffProc.kill('SIGKILL'); } catch {}
       ffProc = null;
     }
+  };
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
+    stopProcs();
     if (activeStreams.get(serial)?.cleanup === cleanup) {
       activeStreams.delete(serial);
     }
@@ -1015,8 +1025,10 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
   if (closed) return;
 
   const streamWidth = Math.max(240, Math.min(1080, Number(req.query.w) || settings.streamWidth || 480));
-  const bitrate = Math.max(500000, Math.min(8000000, Number(req.query.bitrate) || settings.streamBitrate || 1500000));
-  // Round to multiple of 16 so Android hardware MediaCodec accepts --size directly (7x fewer pixels to encode & transfer!)
+  const streamFps = Math.max(15, Math.min(60, Number(req.query.fps) || settings.streamFps || 30));
+  const bitrate = Math.max(500000, Math.min(8000000, Number(req.query.bitrate) || settings.streamBitrate || 2000000));
+  // Match ScrcpyPlayer's exact maxSize formula so MJPEG & H.264 share the same 15s warm scrcpy-server session!
+  const scrcpyMaxSize = Math.max(720, Math.min(1600, Math.round(streamWidth * 2)));
   const encW = Math.max(240, Math.round(streamWidth / 16) * 16);
   const rawH = Math.round((encW * (settings.screenHeight || 2400)) / Math.max(1, settings.screenWidth || 1080));
   const encH = Math.max(320, Math.round(rawH / 16) * 16);
@@ -1027,27 +1039,69 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
     Pragma: 'no-cache',
     Connection: 'close',
   });
+  res.flushHeaders();
 
-  // Step 1: Send 1 instant initial JPEG frame so static screens appear immediately (<0.5s)
-  try {
-    const snap = await adb.captureScreenshot(serial);
-    if (!closed && snap.ok && snap.buffer) {
-      const jpeg = await pngBufferToJpeg(snap.buffer, encW);
-      if (!closed && jpeg.length > 0) {
-        res.write(
-          `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.length}\r\n\r\n`
-        );
-        res.write(jpeg);
-        res.write('\r\n');
+  // Helper: attach low-delay FFmpeg H.264 -> MJPEG transcoder with stale-frame backpressure dropping
+  const spawnMjpegFfmpeg = () => {
+    const ff = spawn('ffmpeg', [
+      '-hide_banner',
+      '-loglevel', 'error',
+      '-probesize', '32768',
+      '-analyzeduration', '0',
+      '-flags', 'low_delay',
+      '-f', 'h264',
+      '-i', 'pipe:0',
+      '-fps_mode', 'passthrough',
+      '-f', 'image2pipe',
+      '-vcodec', 'mjpeg',
+      '-q:v', '6',
+      '-flush_packets', '1',
+      'pipe:1',
+    ]);
+    ff.stdin.on('error', () => {});
+    ff.stdout.on('error', () => {});
+
+    let buf = Buffer.alloc(0);
+    const SOI = Buffer.from([0xff, 0xd8]);
+    const EOI = Buffer.from([0xff, 0xd9]);
+
+    ff.stdout.on('data', (chunk) => {
+      if (closed || res.writableEnded) return;
+      buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+      if (buf.length > 2 * 1024 * 1024) {
+        buf = Buffer.alloc(0);
+        return;
       }
-    }
-  } catch {}
+      let start = buf.indexOf(SOI);
+      while (start !== -1) {
+        const end = buf.indexOf(EOI, start + 2);
+        if (end === -1) break;
+        const frame = buf.subarray(start, end + 2);
+        buf = buf.subarray(end + 2);
+        if (!closed && !res.writableEnded && !res.writableNeedDrain) {
+          try {
+            res.write(
+              `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`
+            );
+            res.write(frame);
+            res.write('\r\n');
+          } catch {
+            cleanup();
+            return;
+          }
+        }
+        start = buf.indexOf(SOI);
+      }
+    });
 
-  if (closed) return;
+    ff.on('error', () => cleanup());
+    return ff;
+  };
 
-  // Step 2: Continuous hardware-scaled H.264 -> FFmpeg -> MJPEG with backpressure frame dropping
-  const startPipeline = () => {
+  // Fallback pipeline: legacy adb screenrecord (only used if scrcpy-server is unavailable or fails)
+  const startLegacyScreenrecord = () => {
     if (closed) return;
+    stopProcs();
     try {
       adbProc = spawn(adb.ADB_BIN, [
         '-s',
@@ -1055,88 +1109,71 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
         'exec-out',
         `screenrecord --output-format=h264 --size ${encW}x${encH} --bit-rate ${bitrate} --time-limit 180 -`,
       ]);
-
-      ffProc = spawn('ffmpeg', [
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-f',
-        'h264',
-        '-i',
-        'pipe:0',
-        '-fps_mode',
-        'passthrough',
-        '-f',
-        'image2pipe',
-        '-vcodec',
-        'mjpeg',
-        '-q:v',
-        '6',
-        '-flush_packets',
-        '1',
-        'pipe:1',
-      ]);
-
+      ffProc = spawnMjpegFfmpeg();
       adbProc.stdout.on('error', () => {});
-      ffProc.stdin.on('error', () => {});
-      ffProc.stdout.on('error', () => {});
-
       adbProc.stdout.pipe(ffProc.stdin);
-
-      // Parse complete JPEG frames (FFD8 ... FFD9) and drop stale frames if client socket is busy
-      let buf = Buffer.alloc(0);
-      const SOI = Buffer.from([0xff, 0xd8]);
-      const EOI = Buffer.from([0xff, 0xd9]);
-
-      ffProc.stdout.on('data', (chunk) => {
-        if (closed || res.writableEnded) return;
-        buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
-        if (buf.length > 2 * 1024 * 1024) {
-          buf = Buffer.alloc(0);
-          return;
-        }
-        let start = buf.indexOf(SOI);
-        while (start !== -1) {
-          const end = buf.indexOf(EOI, start + 2);
-          if (end === -1) break;
-          const frame = buf.subarray(start, end + 2);
-          buf = buf.subarray(end + 2);
-          // Only write if socket isn't backed up; otherwise drop stale frame to keep latency near zero
-          if (!closed && !res.writableEnded && !res.writableNeedDrain) {
-            try {
-              res.write(
-                `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`
-              );
-              res.write(frame);
-              res.write('\r\n');
-            } catch {
-              cleanup();
-              return;
-            }
-          }
-          start = buf.indexOf(SOI);
-        }
-      });
-
-      ffProc.on('close', () => {
-        if (adbProc) {
-          try { adbProc.kill('SIGKILL'); } catch {}
-          adbProc = null;
-        }
-        ffProc = null;
-        if (!closed) {
-          restartTimer = setTimeout(startPipeline, 400);
-        }
-      });
-
       adbProc.on('error', () => cleanup());
-      ffProc.on('error', () => cleanup());
+      ffProc.on('close', () => {
+        stopProcs();
+        if (!closed) {
+          restartTimer = setTimeout(startLegacyScreenrecord, 400);
+        }
+      });
     } catch {
       cleanup();
     }
   };
 
-  startPipeline();
+  // Primary ultra-low-latency pipeline: shared scrcpy-server v3.1 (zero MediaCodec lag, no 180s limit, 4ms warm switch)
+  const startScrcpyMjpeg = () => {
+    if (closed) return;
+    stopProcs();
+    try {
+      const ff = spawnMjpegFfmpeg();
+      ffProc = ff;
+      let scrcpyFailed = false;
+
+      unsubscribeScrcpy = subscribeScrcpyH264(
+        serial,
+        { maxSize: scrcpyMaxSize, maxFps: streamFps, bitrate },
+        {
+          onData: (h264Chunk) => {
+            if (closed || !ffProc || ffProc.stdin.destroyed || !ffProc.stdin.writable) return;
+            try {
+              ffProc.stdin.write(h264Chunk);
+            } catch {}
+          },
+          onError: () => {
+            scrcpyFailed = true;
+            if (!closed) startLegacyScreenrecord();
+          },
+          onClose: () => {
+            if (!closed && !scrcpyFailed) {
+              stopProcs();
+              restartTimer = setTimeout(startScrcpyMjpeg, 400);
+            }
+          },
+          isBackpressured: () =>
+            Boolean(res.writableNeedDrain || ffProc?.stdin?.writableNeedDrain),
+        }
+      );
+
+      ff.on('close', () => {
+        if (!closed && !scrcpyFailed) {
+          stopProcs();
+          restartTimer = setTimeout(startScrcpyMjpeg, 400);
+        }
+      });
+    } catch {
+      startLegacyScreenrecord();
+    }
+  };
+
+  if (isScrcpyAvailable()) {
+    startScrcpyMjpeg();
+  } else {
+    startLegacyScreenrecord();
+  }
 });
 
 app.get('/api/devices/:serial/screenshot', async (req, res) => {

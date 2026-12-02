@@ -267,7 +267,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
 
   const previewSrc = activeDevice
     ? isLiveMjpeg
-      ? `/api/devices/${encodeURIComponent(activeDevice.serial)}/stream?w=${settings.streamWidth}&bitrate=${settings.streamBitrate}&t=${screenNonce}`
+      ? `/api/devices/${encodeURIComponent(activeDevice.serial)}/stream?w=${settings.streamWidth}&fps=${settings.streamFps || 30}&bitrate=${settings.streamBitrate}&t=${screenNonce}`
       : `/api/devices/${encodeURIComponent(activeDevice.serial)}/screenshot?t=${screenNonce}`
     : '';
 

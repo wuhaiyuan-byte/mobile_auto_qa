@@ -122,11 +122,28 @@ function cleanupAllScrcpy() {
   activeScrcpySessions.clear();
 }
 
-async function attachScrcpyWebSocket(ws, serial, options = {}) {
+/**
+ * Subscribe any consumer (WebSocket H.264 player OR FFmpeg MJPEG transcoder)
+ * to a shared, warm-pooled scrcpy-server v3.1 Annex-B H.264 session.
+ * Returns an unsubscribe() function.
+ */
+function subscribeScrcpyH264(serial, options = {}, callbacks = {}) {
+  const sub = {
+    onReady: callbacks.onReady || (() => {}),
+    onData: callbacks.onData || (() => {}),
+    onError: callbacks.onError || (() => {}),
+    onClose: callbacks.onClose || (() => {}),
+    isBackpressured: callbacks.isBackpressured || (() => false),
+    closed: false,
+    gotLiveFrame: false,
+    kickTimer: null,
+  };
+
   if (!isScrcpyAvailable()) {
-    ws.send(JSON.stringify({ type: 'error', message: 'scrcpy-server binary not installed' }));
-    ws.close();
-    return;
+    sub.closed = true;
+    sub.onError('scrcpy-server binary not installed');
+    sub.onClose();
+    return () => {};
   }
 
   const maxSize = Math.max(480, Math.min(1600, Math.round(Number(options.maxSize) || 960)));
@@ -134,6 +151,20 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
   const bitrate = Math.max(500000, Math.min(8000000, Math.round(Number(options.bitrate) || 2000000)));
   const forceFresh = Boolean(options.fresh);
   const sessionKey = `${maxSize}:${maxFps}:${bitrate}`;
+
+  const detachFrom = (sess) => {
+    if (sub.kickTimer) {
+      clearTimeout(sub.kickTimer);
+      sub.kickTimer = null;
+    }
+    sub.closed = true;
+    sess.subscribers.delete(sub);
+    if (sess.subscribers.size === 0 && !sess.closed) {
+      sess.idleTimer = setTimeout(() => {
+        if (sess.subscribers.size === 0) sess.cleanup();
+      }, 15000);
+    }
+  };
 
   // 1. FAST PATH: Reuse warm scrcpy-server with complete SPS + PPS + complete IDR Access Unit
   const existing = activeScrcpySessions.get(serial);
@@ -151,23 +182,21 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
       clearTimeout(existing.idleTimer);
       existing.idleTimer = null;
     }
-    existing.clients.add(ws);
-    if (ws.readyState === ws.OPEN) {
-      ws.send(JSON.stringify({ type: 'ready', maxSize, maxFps, bitrate, warm: true }));
-      const initAu = Buffer.concat([existing.sps, existing.pps, existing.lastIdr]);
-      ws.send(initAu, { binary: true });
-    }
-    const detach = () => {
-      existing.clients.delete(ws);
-      if (existing.clients.size === 0 && !existing.closed) {
-        existing.idleTimer = setTimeout(() => {
-          if (existing.clients.size === 0) existing.cleanup();
-        }, 15000);
+    existing.subscribers.add(sub);
+    sub.onReady({ maxSize, maxFps, bitrate, warm: true });
+    const initAu = Buffer.concat([existing.sps, existing.pps, existing.lastIdr]);
+    sub.onData(initAu, true);
+    // If the phone screen is completely static and no 2nd frame arrives within 120ms,
+    // resend initAu once so JMuxer (MSE) and FFmpeg immediately flush frame #1 without stalling.
+    sub.kickTimer = setTimeout(() => {
+      sub.kickTimer = null;
+      if (!sub.closed && !sub.gotLiveFrame && !existing.closed && existing.sps && existing.pps && existing.lastIdr) {
+        try {
+          sub.onData(Buffer.concat([existing.sps, existing.pps, existing.lastIdr]), true);
+        } catch {}
       }
-    };
-    ws.on('close', detach);
-    ws.on('error', detach);
-    return;
+    }, 120);
+    return () => detachFrom(existing);
   }
 
   if (existing) {
@@ -183,7 +212,7 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
     key: sessionKey,
     closed: false,
     ready: false,
-    clients: new Set([ws]),
+    subscribers: new Set([sub]),
     sps: null,
     pps: null,
     lastIdr: null,
@@ -211,193 +240,218 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
       if (activeScrcpySessions.get(serial) === session) {
         activeScrcpySessions.delete(serial);
       }
-      for (const client of session.clients) {
-        try {
-          if (client.readyState === client.OPEN || client.readyState === client.CONNECTING) {
-            client.close();
-          }
-        } catch {}
+      for (const s of session.subscribers) {
+        if (s.kickTimer) {
+          clearTimeout(s.kickTimer);
+          s.kickTimer = null;
+        }
+        s.closed = true;
+        try { s.onClose(); } catch {}
       }
-      session.clients.clear();
+      session.subscribers.clear();
     },
   };
 
   activeScrcpySessions.set(serial, session);
 
-  const detachInitial = () => {
-    session.clients.delete(ws);
-    if (session.clients.size === 0 && !session.closed) {
-      session.idleTimer = setTimeout(() => {
-        if (session.clients.size === 0) session.cleanup();
-      }, 15000);
-    }
-  };
-  ws.on('close', detachInitial);
-  ws.on('error', detachInitial);
+  (async () => {
+    try {
+      const scrcpyBin = resolveScrcpyBinary();
+      // 0. Ensure phone screen is awake
+      execAdbSimple(['-s', serial, 'shell', 'input', 'keyevent', '224'], 2500).catch(() => {});
 
-  try {
-    const scrcpyBin = resolveScrcpyBinary();
-    // 0. Ensure phone screen is awake
-    execAdbSimple(['-s', serial, 'shell', 'input', 'keyevent', '224'], 2500).catch(() => {});
-
-    // 1. Push scrcpy-server jar once per device serial + version
-    const pushKey = `${serial}@${scrcpyBin.version}`;
-    if (!pushedSerials.has(pushKey) || forceFresh) {
-      const pushRes = await execAdbSimple(['-s', serial, 'push', scrcpyBin.file, SCRCPY_JAR_REMOTE], 8000);
-      if (session.closed) return;
-      if (!pushRes.ok) {
-        throw new Error(`推送 scrcpy-server 失败: ${pushRes.stderr}`);
-      }
-      pushedSerials.add(pushKey);
-    }
-
-    // 2. Launch scrcpy-server with automatic 2-attempt retry (handles transient Android 15/MagicOS app_process aborts)
-    let connected = null;
-    let lastLaunchErr = '';
-    for (let attempt = 1; attempt <= 2 && !session.closed; attempt++) {
-      if (localPort) {
-        await execAdbSimple(['-s', serial, 'forward', '--remove', `tcp:${localPort}`], 2000).catch(() => {});
-        localPort = null;
-      }
-      localPort = await getFreePort();
-      if (session.closed) return;
-
-      const scidHex = crypto.randomBytes(4).toString('hex').replace(/^./, '1');
-      const socketName = `scrcpy_${scidHex}`;
-      const fwdRes = await execAdbSimple(
-        ['-s', serial, 'forward', `tcp:${localPort}`, `localabstract:${socketName}`],
-        5000
-      );
-      if (session.closed) return;
-      if (!fwdRes.ok) {
-        lastLaunchErr = `ADB 端口转发失败: ${fwdRes.stderr}`;
-        continue;
+      // 1. Push scrcpy-server jar once per device serial + version
+      const pushKey = `${serial}@${scrcpyBin.version}`;
+      if (!pushedSerials.has(pushKey) || forceFresh) {
+        const pushRes = await execAdbSimple(['-s', serial, 'push', scrcpyBin.file, SCRCPY_JAR_REMOTE], 8000);
+        if (session.closed) return;
+        if (!pushRes.ok) {
+          throw new Error(`推送 scrcpy-server 失败: ${pushRes.stderr}`);
+        }
+        pushedSerials.add(pushKey);
       }
 
-      const serverCmd = [
-        `CLASSPATH=${SCRCPY_JAR_REMOTE}`,
-        'app_process',
-        '/',
-        'com.genymobile.scrcpy.Server',
-        scrcpyBin.version,
-        `scid=${scidHex}`,
-        'log_level=error',
-        'video=true',
-        'audio=false',
-        'control=false',
-        'stay_awake=true',
-        'tunnel_forward=true',
-        'raw_stream=true',
-        'video_codec=h264',
-        `max_size=${maxSize}`,
-        `video_bit_rate=${bitrate}`,
-        `max_fps=${maxFps}`,
-        'send_frame_meta=false',
-        'send_device_meta=false',
-        'send_codec_meta=false',
-        'send_dummy_byte=false',
-        'video_codec_options=profile=1,max-bframes=0,i-frame-interval=1,repeat-previous-frame-after:long=100000',
-      ].join(' ');
+      // 2. Launch scrcpy-server with automatic 2-attempt retry (handles transient Android 15/MagicOS app_process aborts)
+      let connected = null;
+      let lastLaunchErr = '';
+      for (let attempt = 1; attempt <= 2 && !session.closed; attempt++) {
+        if (localPort) {
+          await execAdbSimple(['-s', serial, 'forward', '--remove', `tcp:${localPort}`], 2000).catch(() => {});
+          localPort = null;
+        }
+        localPort = await getFreePort();
+        if (session.closed) return;
 
-      let attemptExited = false;
-      let stderrBuf = '';
-      adbProc = spawn(adb.ADB_BIN, ['-s', serial, 'shell', serverCmd]);
-      adbProc.stderr.on('data', (d) => { stderrBuf += d.toString(); });
-      adbProc.stdout.on('data', (d) => { stderrBuf += d.toString(); });
-      adbProc.on('close', () => {
-        attemptExited = true;
-      });
+        const scidHex = crypto.randomBytes(4).toString('hex').replace(/^./, '1');
+        const socketName = `scrcpy_${scidHex}`;
+        const fwdRes = await execAdbSimple(
+          ['-s', serial, 'forward', `tcp:${localPort}`, `localabstract:${socketName}`],
+          5000
+        );
+        if (session.closed) return;
+        if (!fwdRes.ok) {
+          lastLaunchErr = `ADB 端口转发失败: ${fwdRes.stderr}`;
+          continue;
+        }
 
-      try {
-        connected = await connectTcpWithRetry(localPort, 4000, () => session.closed || attemptExited);
-        break;
-      } catch (e) {
-        lastLaunchErr = stderrBuf.trim() || e.message;
-        try { adbProc?.kill('SIGKILL'); } catch {}
-        adbProc = null;
-        if (attempt < 2 && !session.closed) {
-          await new Promise((r) => setTimeout(r, 250));
+        const serverCmd = [
+          `CLASSPATH=${SCRCPY_JAR_REMOTE}`,
+          'app_process',
+          '/',
+          'com.genymobile.scrcpy.Server',
+          scrcpyBin.version,
+          `scid=${scidHex}`,
+          'log_level=error',
+          'video=true',
+          'audio=false',
+          'control=false',
+          'stay_awake=true',
+          'tunnel_forward=true',
+          'raw_stream=true',
+          'video_codec=h264',
+          `max_size=${maxSize}`,
+          `video_bit_rate=${bitrate}`,
+          `max_fps=${maxFps}`,
+          'send_frame_meta=false',
+          'send_device_meta=false',
+          'send_codec_meta=false',
+          'send_dummy_byte=false',
+          'video_codec_options=profile=1,max-bframes=0,i-frame-interval=1,repeat-previous-frame-after:long=100000',
+        ].join(' ');
+
+        let attemptExited = false;
+        let stderrBuf = '';
+        adbProc = spawn(adb.ADB_BIN, ['-s', serial, 'shell', serverCmd]);
+        adbProc.stderr.on('data', (d) => { stderrBuf += d.toString(); });
+        adbProc.stdout.on('data', (d) => { stderrBuf += d.toString(); });
+        adbProc.on('close', () => {
+          attemptExited = true;
+        });
+
+        try {
+          connected = await connectTcpWithRetry(localPort, 4000, () => session.closed || attemptExited);
+          break;
+        } catch (e) {
+          lastLaunchErr = stderrBuf.trim() || e.message;
+          try { adbProc?.kill('SIGKILL'); } catch {}
+          adbProc = null;
+          if (attempt < 2 && !session.closed) {
+            await new Promise((r) => setTimeout(r, 250));
+          }
         }
       }
-    }
 
-    if (session.closed) {
-      if (connected?.socket) try { connected.socket.destroy(); } catch {}
-      return;
-    }
-    if (!connected) {
-      pushedSerials.delete(pushKey);
-      throw new Error(`scrcpy-server 启动失败: ${lastLaunchErr.slice(0, 160)}`);
-    }
-
-    const { socket, firstChunk } = connected;
-    videoSocket = socket;
-    session.ready = true;
-
-    const broadcast = (payload, isCritical) => {
-      if (session.closed) return;
-      for (const client of session.clients) {
-        if (client.readyState !== client.OPEN) continue;
-        // Never drop critical SPS/PPS/IDR frames; only skip non-IDR frames if socket is severely backed up
-        if (!isCritical && client.bufferedAmount > 1024 * 1024) continue;
-        try {
-          client.send(payload, { binary: true });
-        } catch {}
-      }
-    };
-
-    const feedFramer = createAnnexBFramer((nal, nalType) => {
-      if (nalType === 7) {
-        session.sps = nal;
+      if (session.closed) {
+        if (connected?.socket) try { connected.socket.destroy(); } catch {}
         return;
       }
-      if (nalType === 8) {
-        session.pps = nal;
-        return;
+      if (!connected) {
+        pushedSerials.delete(pushKey);
+        throw new Error(`scrcpy-server 启动失败: ${lastLaunchErr.slice(0, 160)}`);
       }
-      if (nalType === 5) {
-        session.lastIdr = nal;
-        // Bundle SPS + PPS + complete IDR as one clean Access Unit for JMuxer
-        const parts = [];
-        if (session.sps) parts.push(session.sps);
-        if (session.pps) parts.push(session.pps);
-        parts.push(nal);
-        broadcast(Buffer.concat(parts), true);
-        return;
-      }
-      if (nalType === 1) {
-        // Complete non-IDR P-frame
-        broadcast(nal, false);
-      }
-    });
 
-    for (const client of session.clients) {
-      if (client.readyState === client.OPEN) {
+      const { socket, firstChunk } = connected;
+      videoSocket = socket;
+      session.ready = true;
+
+      const broadcast = (payload, isCritical) => {
+        if (session.closed) return;
+        for (const s of session.subscribers) {
+          if (s.closed) continue;
+          s.gotLiveFrame = true;
+          if (!isCritical && s.isBackpressured()) continue;
+          try {
+            s.onData(payload, isCritical);
+          } catch {}
+        }
+      };
+
+      const feedFramer = createAnnexBFramer((nal, nalType) => {
+        if (nalType === 7) {
+          session.sps = nal;
+          return;
+        }
+        if (nalType === 8) {
+          session.pps = nal;
+          return;
+        }
+        if (nalType === 5) {
+          session.lastIdr = nal;
+          const parts = [];
+          if (session.sps) parts.push(session.sps);
+          if (session.pps) parts.push(session.pps);
+          parts.push(nal);
+          broadcast(Buffer.concat(parts), true);
+          return;
+        }
+        if (nalType === 1) {
+          broadcast(nal, false);
+        }
+      });
+
+      for (const s of session.subscribers) {
+        if (!s.closed) {
+          try { s.onReady({ maxSize, maxFps, bitrate, warm: false }); } catch {}
+        }
+      }
+
+      feedFramer(firstChunk);
+      videoSocket.on('data', feedFramer);
+      videoSocket.on('close', () => session.cleanup());
+      videoSocket.on('error', () => session.cleanup());
+    } catch (err) {
+      for (const s of session.subscribers) {
+        if (!s.closed) {
+          try { s.onError(err.message || 'scrcpy 启动失败'); } catch {}
+        }
+      }
+      session.cleanup();
+    }
+  })();
+
+  return () => detachFrom(session);
+}
+
+async function attachScrcpyWebSocket(ws, serial, options = {}) {
+  const unsubscribe = subscribeScrcpyH264(serial, options, {
+    onReady: (info) => {
+      if (ws.readyState === ws.OPEN) {
         try {
-          client.send(JSON.stringify({ type: 'ready', maxSize, maxFps, bitrate, warm: false }));
+          ws.send(JSON.stringify({ type: 'ready', ...info }));
         } catch {}
       }
-    }
-
-    feedFramer(firstChunk);
-    videoSocket.on('data', feedFramer);
-    videoSocket.on('close', () => session.cleanup());
-    videoSocket.on('error', () => session.cleanup());
-  } catch (err) {
-    pushedSerials.delete(serial);
-    for (const client of session.clients) {
-      if (client.readyState === client.OPEN) {
+    },
+    onData: (payload) => {
+      if (ws.readyState === ws.OPEN) {
         try {
-          client.send(JSON.stringify({ type: 'error', message: err.message || 'scrcpy 启动失败' }));
+          ws.send(payload, { binary: true });
         } catch {}
       }
-    }
-    session.cleanup();
-  }
+    },
+    onError: (message) => {
+      if (ws.readyState === ws.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'error', message }));
+        } catch {}
+      }
+    },
+    onClose: () => {
+      try {
+        if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
+          ws.close();
+        }
+      } catch {}
+    },
+    isBackpressured: () => ws.bufferedAmount > 1024 * 1024,
+  });
+
+  ws.on('close', unsubscribe);
+  ws.on('error', unsubscribe);
 }
 
 module.exports = {
   isScrcpyAvailable,
+  subscribeScrcpyH264,
   attachScrcpyWebSocket,
   cleanupAllScrcpy,
 };
