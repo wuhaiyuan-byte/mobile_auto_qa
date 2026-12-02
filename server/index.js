@@ -309,9 +309,16 @@ app.get('/api/devices', async (_req, res) => {
     }
   }
 
+  // Filter out devices the user explicitly deleted (until they explicitly re-add via wizard)
+  const dismissedSet = new Set(store.dismissedDevices || []);
+  const visibleLive = dedupedLive.filter((d) => {
+    const canon = getCanonicalKey(d.serial);
+    return !dismissedSet.has(d.serial) && !dismissedSet.has(canon);
+  });
+
   const liveMap = new Map();
   const liveByCanonical = new Map();
-  for (const d of dedupedLive) {
+  for (const d of visibleLive) {
     liveMap.set(d.serial, d);
     liveByCanonical.set(getCanonicalKey(d.serial), d);
   }
@@ -331,8 +338,8 @@ app.get('/api/devices', async (_req, res) => {
   }
   store.savedDevices = dedupedSaved;
 
-  // Sync live devices with savedDevices
-  for (const d of dedupedLive) {
+  // Sync visible live devices with savedDevices
+  for (const d of visibleLive) {
     const canon = getCanonicalKey(d.serial);
     const matchingMdns = endpointByInstance.get(canon) || instanceByEndpoint.get(d.serial);
     const existing = (store.savedDevices || []).find(
@@ -387,7 +394,7 @@ app.get('/api/devices', async (_req, res) => {
   const savedCanonical = new Set(
     saved.map((s) => (s.mode === 'demo' ? s.id : s.mdnsInstance || getCanonicalKey(s.serial)))
   );
-  const discovered = dedupedLive
+  const discovered = visibleLive
     .filter((d) => !savedCanonical.has(getCanonicalKey(d.serial)))
     .map((d) => ({
       id: `live-${d.serial}`,
@@ -600,6 +607,12 @@ function saveConfirmedDeviceToStore(device) {
     };
   }
 
+  if (store.dismissedDevices) {
+    store.dismissedDevices = store.dismissedDevices.filter(
+      (k) => k !== device.serial && k !== device.mdnsInstance
+    );
+  }
+
   writeStore(store);
   return record;
 }
@@ -786,10 +799,29 @@ app.patch('/api/devices/saved/:id', (req, res) => {
   res.json({ ok: true, device: target });
 });
 
-app.delete('/api/devices/saved/:id', (req, res) => {
+app.delete('/api/devices/saved/:id', async (req, res) => {
   const store = readStore();
-  store.savedDevices = (store.savedDevices || []).filter((d) => d.id !== req.params.id);
+  const id = req.params.id;
+  if (id === 'demo-android-01') {
+    return res.status(400).json({ ok: false, error: '内置演示机不可删除' });
+  }
+  const target = (store.savedDevices || []).find((d) => d.id === id);
+  const serialFromEphemeral = id.startsWith('live-') ? id.slice(5) : '';
+  const serial = target?.serial || serialFromEphemeral;
+  const mdnsInstance = target?.mdnsInstance || '';
+
+  store.savedDevices = (store.savedDevices || []).filter((d) => d.id !== id);
+  if (!store.dismissedDevices) store.dismissedDevices = [];
+  if (serial && !store.dismissedDevices.includes(serial)) store.dismissedDevices.push(serial);
+  if (mdnsInstance && !store.dismissedDevices.includes(mdnsInstance)) {
+    store.dismissedDevices.push(mdnsInstance);
+  }
   writeStore(store);
+
+  // Also disconnect Wi-Fi ADB session so it doesn't linger in background
+  if (serial && !serial.startsWith('DEMO-')) {
+    await adb.disconnectWifi(serial).catch(() => {});
+  }
   res.json({ ok: true });
 });
 

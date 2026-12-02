@@ -464,7 +464,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                           <Unlink className="w-3.5 h-3.5" />
                         </button>
                       )}
-                      {d.mode !== 'demo' && !d.isEphemeral && (
+                      {d.mode !== 'demo' && (
                         <button
                           onClick={() => handleDeleteSaved(d.id)}
                           title="删除设备"
