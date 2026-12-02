@@ -65,23 +65,41 @@ function connectTcpWithRetry(port, maxWaitMs = 5000, isClosedFn = () => false) {
   });
 }
 
-function inspectH264Chunk(chunk) {
-  let hasConfig = false;
-  let hasIdr = false;
-  for (let i = 0; i < chunk.length - 4; i++) {
-    if (
-      chunk[i] === 0 &&
-      chunk[i + 1] === 0 &&
-      ((chunk[i + 2] === 1 && i + 3 < chunk.length) ||
-        (chunk[i + 2] === 0 && chunk[i + 3] === 1 && i + 4 < chunk.length))
-    ) {
-      const nalByte = chunk[i + 2] === 1 ? chunk[i + 3] : chunk[i + 4];
-      const nalType = nalByte & 0x1f;
-      if (nalType === 7 || nalType === 8) hasConfig = true;
-      if (nalType === 5) hasIdr = true;
+/**
+ * Annex-B H.264 NAL Unit Framer:
+ * Reassembles arbitrary TCP chunks into 100% complete Annex-B NAL units / Access Units
+ * (each emitted Buffer starts with 00 00 00 01 and ends cleanly at the next start code).
+ * This prevents JMuxer's MSE SourceBuffer from ever receiving a chopped half-frame.
+ */
+function createAnnexBFramer(onNalUnit) {
+  let buf = Buffer.alloc(0);
+  const START4 = Buffer.from([0x00, 0x00, 0x00, 0x01]);
+
+  return (chunk) => {
+    buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+    // Safety cap to prevent unbounded memory growth on malformed streams
+    if (buf.length > 4 * 1024 * 1024) {
+      buf = buf.subarray(buf.length - 512 * 1024);
     }
-  }
-  return { hasConfig, hasIdr };
+
+    let first = buf.indexOf(START4);
+    if (first === -1) return;
+    if (first > 0) {
+      buf = buf.subarray(first);
+      first = 0;
+    }
+
+    while (true) {
+      const next = buf.indexOf(START4, 4);
+      if (next === -1) break;
+      const nal = buf.subarray(0, next);
+      buf = buf.subarray(next);
+      if (nal.length > 4) {
+        const nalType = nal[4] & 0x1f;
+        onNalUnit(Buffer.from(nal), nalType);
+      }
+    }
+  };
 }
 
 function isScrcpyAvailable() {
@@ -108,9 +126,18 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
   const forceFresh = Boolean(options.fresh);
   const sessionKey = `${maxSize}:${maxFps}:${bitrate}`;
 
-  // 1. FAST PATH: Reuse warm scrcpy-server ONLY when we have complete SPS/PPS + full GOP since last IDR
+  // 1. FAST PATH: Reuse warm scrcpy-server with complete SPS + PPS + complete IDR Access Unit
   const existing = activeScrcpySessions.get(serial);
-  if (!forceFresh && existing && existing.key === sessionKey && !existing.closed && existing.ready && existing.configChunk && existing.gopChunks.length > 0) {
+  if (
+    !forceFresh &&
+    existing &&
+    existing.key === sessionKey &&
+    !existing.closed &&
+    existing.ready &&
+    existing.sps &&
+    existing.pps &&
+    existing.lastIdr
+  ) {
     if (existing.idleTimer) {
       clearTimeout(existing.idleTimer);
       existing.idleTimer = null;
@@ -118,10 +145,8 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
     existing.clients.add(ws);
     if (ws.readyState === ws.OPEN) {
       ws.send(JSON.stringify({ type: 'ready', maxSize, maxFps, bitrate, warm: true }));
-      ws.send(existing.configChunk, { binary: true });
-      for (const c of existing.gopChunks) {
-        if (c !== existing.configChunk) ws.send(c, { binary: true });
-      }
+      const initAu = Buffer.concat([existing.sps, existing.pps, existing.lastIdr]);
+      ws.send(initAu, { binary: true });
     }
     const detach = () => {
       existing.clients.delete(ws);
@@ -150,9 +175,9 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
     closed: false,
     ready: false,
     clients: new Set([ws]),
-    configChunk: null,
-    gopChunks: [], // Complete list of chunks from latest IDR onward (never truncated!)
-    gopBytes: 0,
+    sps: null,
+    pps: null,
+    lastIdr: null,
     idleTimer: null,
     cleanup: () => {
       if (session.closed) return;
@@ -202,7 +227,7 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
   ws.on('error', detachInitial);
 
   try {
-    // 0. Ensure phone screen is awake (prevents black screen when phone slept)
+    // 0. Ensure phone screen is awake
     execAdbSimple(['-s', serial, 'shell', 'input', 'keyevent', '224'], 2500).catch(() => {});
 
     // 1. Push scrcpy-server jar once per device serial
@@ -231,7 +256,7 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
       throw new Error(`ADB 端口转发失败: ${fwdRes.stderr}`);
     }
 
-    // 3. Launch scrcpy-server with stay_awake + 100ms repeat-previous-frame-after
+    // 3. Launch scrcpy-server with properly typed :long MediaCodec option
     const serverCmd = [
       `CLASSPATH=${SCRCPY_JAR_REMOTE}`,
       'app_process',
@@ -254,7 +279,7 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
       'send_device_meta=false',
       'send_codec_meta=false',
       'send_dummy_byte=false',
-      'video_codec_options=i-frame-interval=1,repeat-previous-frame-after=100000',
+      'video_codec_options=i-frame-interval=1,repeat-previous-frame-after:long=100000',
     ].join(' ');
 
     adbProc = spawn(adb.ADB_BIN, ['-s', serial, 'shell', serverCmd]);
@@ -283,26 +308,42 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
     videoSocket = socket;
     session.ready = true;
 
-    const handleChunk = (chunk) => {
+    const broadcast = (payload, isCritical) => {
       if (session.closed) return;
-      const { hasConfig, hasIdr } = inspectH264Chunk(chunk);
-      if (hasConfig) session.configChunk = chunk;
-      if (hasIdr) {
-        session.gopChunks = [chunk];
-        session.gopBytes = chunk.length;
-      } else if (session.gopChunks.length > 0 && session.gopBytes + chunk.length < 512 * 1024) {
-        session.gopChunks.push(chunk);
-        session.gopBytes += chunk.length;
-      }
-
       for (const client of session.clients) {
         if (client.readyState !== client.OPEN) continue;
-        if (client.bufferedAmount > 512 * 1024) continue;
+        // Never drop critical SPS/PPS/IDR frames; only skip non-IDR frames if socket is severely backed up
+        if (!isCritical && client.bufferedAmount > 1024 * 1024) continue;
         try {
-          client.send(chunk, { binary: true });
+          client.send(payload, { binary: true });
         } catch {}
       }
     };
+
+    const feedFramer = createAnnexBFramer((nal, nalType) => {
+      if (nalType === 7) {
+        session.sps = nal;
+        return;
+      }
+      if (nalType === 8) {
+        session.pps = nal;
+        return;
+      }
+      if (nalType === 5) {
+        session.lastIdr = nal;
+        // Bundle SPS + PPS + complete IDR as one clean Access Unit for JMuxer
+        const parts = [];
+        if (session.sps) parts.push(session.sps);
+        if (session.pps) parts.push(session.pps);
+        parts.push(nal);
+        broadcast(Buffer.concat(parts), true);
+        return;
+      }
+      if (nalType === 1) {
+        // Complete non-IDR P-frame
+        broadcast(nal, false);
+      }
+    });
 
     for (const client of session.clients) {
       if (client.readyState === client.OPEN) {
@@ -311,9 +352,9 @@ async function attachScrcpyWebSocket(ws, serial, options = {}) {
         } catch {}
       }
     }
-    handleChunk(firstChunk);
 
-    videoSocket.on('data', handleChunk);
+    feedFramer(firstChunk);
+    videoSocket.on('data', feedFramer);
     videoSocket.on('close', () => session.cleanup());
     videoSocket.on('error', () => session.cleanup());
   } catch (err) {
