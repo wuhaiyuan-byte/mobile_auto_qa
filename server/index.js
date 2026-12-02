@@ -420,13 +420,23 @@ app.post('/api/devices/reconnect', async (req, res) => {
   const { serial, ip, port, mdnsInstance } = req.body || {};
   const mdns = await adb.listMdnsServices();
   const connectable = (mdns.services || []).filter((s) => s.isConnectable);
+  const storeForCheck = readStore();
+  // Collect mDNS instances owned by OTHER saved devices so reconnect can NEVER hijack another phone
+  const otherOwnedInstances = new Set(
+    (storeForCheck.savedDevices || [])
+      .filter((d) => d.serial !== serial && (!mdnsInstance || d.mdnsInstance !== mdnsInstance))
+      .map((d) => d.mdnsInstance)
+      .filter(Boolean)
+  );
 
-  // 1. Prefer matching mDNS broadcast (gets the latest port automatically without re-pairing!)
+  // 1. STRICT identity match only (never blindly grab an unrelated connectable[0]!)
   const matched =
     connectable.find((s) => mdnsInstance && s.instance === mdnsInstance) ||
     connectable.find((s) => serial && String(serial).startsWith(s.instance)) ||
-    connectable.find((s) => ip && s.ip === ip) ||
-    (connectable.length === 1 ? connectable[0] : null);
+    connectable.find(
+      (s) => ip && s.ip === ip && !otherOwnedInstances.has(s.instance) && (!mdnsInstance || s.instance === mdnsInstance)
+    ) ||
+    null;
 
   if (matched) {
     const r = await adb.connectWifi(matched.ip, matched.port);
@@ -452,13 +462,13 @@ app.post('/api/devices/reconnect', async (req, res) => {
     });
   }
 
-  // 2. Fallback to saved IP:port
+  // 2. Fallback to saved IP:port (only reconnects to that exact device's saved IP)
   if (ip) {
     const r = await adb.connectWifi(ip, port || 5555);
     return res.json({
       ok: r.ok,
       serial: `${ip}:${port || 5555}`,
-      message: r.ok ? `已重连 ${ip}:${port || 5555}` : `重连失败：${r.message}（请确认手机已开启无线调试）`,
+      message: r.ok ? `已重连 ${ip}:${port || 5555}` : `重连失败：${r.message}（该设备当前未广播无线调试，请检查手机无线调试开关）`,
     });
   }
 
@@ -532,7 +542,7 @@ app.post('/api/devices/pair', async (req, res) => {
     await new Promise((r) => setTimeout(r, 900));
     const mdns = await adb.listMdnsServices();
     const connectable = (mdns.services || []).filter((s) => s.isConnectable);
-    const target = connectable.find((s) => s.ip === cleanIp) || (connectable.length === 1 ? connectable[0] : null);
+    const target = connectable.find((s) => s.ip === cleanIp) || null;
     if (target) {
       const conn = await adb.connectWifi(target.ip, target.port);
       if (conn.ok) {
