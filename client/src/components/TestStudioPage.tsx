@@ -222,18 +222,15 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
   };
 
   return (
-    <div className="space-y-5">
-      {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-zinc-200">
+    <div className="space-y-4">
+      {/* Compact Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-zinc-200">
         <div>
-          <div className="text-[11px] font-mono uppercase tracking-widest text-zinc-400">
-            STUDIO // TEST ORCHESTRATION & RUNNER
-          </div>
-          <h1 className="text-2xl font-semibold tracking-tight text-zinc-950 mt-1">
+          <h1 className="text-xl font-semibold tracking-tight text-zinc-950">
             用例编排与实时执行台
           </h1>
-          <p className="text-sm text-zinc-500 mt-1">
-            用自然语言编写小程序测试流程，实时生成标准 Midscene YAML 并在真机或演示设备上运行。
+          <p className="text-xs text-zinc-500 mt-0.5">
+            自然语言编排小程序步骤，实时同步 Midscene YAML 并在右侧同步查看真机执行画面。
           </p>
         </div>
 

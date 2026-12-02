@@ -124,7 +124,7 @@ export default function App() {
         onStopRun={handleStopRun}
       />
 
-      <main className="flex-1 min-w-0 p-6 lg:p-8 max-w-[1440px]">
+      <main className="flex-1 min-w-0 px-5 py-4 lg:px-7 lg:py-5 max-w-[1440px]">
         {activeNav === 'overview' && (
           <OverviewPage
             devices={devices}

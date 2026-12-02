@@ -59,18 +59,15 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
   };
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-zinc-200 no-print">
+    <div className="space-y-4">
+      {/* Compact Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-zinc-200 no-print">
         <div>
-          <div className="text-[11px] font-mono uppercase tracking-widest text-zinc-400">
-            REPORTS // ARCHIVE & EXPORT
-          </div>
-          <h1 className="text-2xl font-semibold tracking-tight text-zinc-950 mt-1">
+          <h1 className="text-xl font-semibold tracking-tight text-zinc-950">
             测试报告与导出中心
           </h1>
-          <p className="text-sm text-zinc-500 mt-1">
-            查看每次小程序视觉回归测试的完整步骤明细、Token 成本与日志，支持导出 HTML / Markdown / JSON 及打印 PDF。
+          <p className="text-xs text-zinc-500 mt-0.5">
+            查看官方可视化截图回放、步骤耗时与日志，支持导出 HTML / Markdown / JSON 及打印 PDF。
           </p>
         </div>
 

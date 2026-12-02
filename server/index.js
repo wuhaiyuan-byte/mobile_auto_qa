@@ -851,16 +851,23 @@ async function getOrInitDeviceSettings(serial) {
   if (!store.deviceSettings) store.deviceSettings = {};
   const existing = findReusableDeviceSettings(store, serial);
   if (existing) {
+    let dirty = false;
+    // Upgrade legacy default 'mjpeg' entries to 'scrcpy' unless the user explicitly pinned a mode
+    if (!serial.startsWith('DEMO-') && existing.streamMode === 'mjpeg' && !existing.userPinnedMode) {
+      existing.streamMode = 'scrcpy';
+      dirty = true;
+    }
     if (!store.deviceSettings[serial]) {
       store.deviceSettings[serial] = existing;
-      writeStore(store);
+      dirty = true;
     }
     if (!existing.density) {
       const detected = await adb.getScreenSize(serial);
       existing.density = detected.density || 480;
       store.deviceSettings[serial] = existing;
-      writeStore(store);
+      dirty = true;
     }
+    if (dirty) writeStore(store);
     return existing;
   }
   const detected = await adb.getScreenSize(serial);
@@ -870,8 +877,9 @@ async function getOrInitDeviceSettings(serial) {
     density: detected.density || 480,
     streamWidth: 480,
     streamFps: 30,
-    streamBitrate: 1500000,
+    streamBitrate: 2000000,
     streamMode: serial.startsWith('DEMO-') ? 'snapshot' : 'scrcpy',
+    userPinnedMode: false,
   };
   store.deviceSettings[serial] = defaults;
   writeStore(store);
@@ -895,6 +903,7 @@ app.put('/api/devices/:serial/settings', async (req, res) => {
     streamFps: Math.max(5, Math.min(60, Number(body.streamFps) || current.streamFps)),
     streamBitrate: Math.max(500000, Math.min(12000000, Number(body.streamBitrate) || current.streamBitrate)),
     streamMode: ['scrcpy', 'mjpeg', 'snapshot'].includes(body.streamMode) ? body.streamMode : 'scrcpy',
+    userPinnedMode: true,
   };
   const store = readStore();
   if (!store.deviceSettings) store.deviceSettings = {};

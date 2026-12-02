@@ -73,17 +73,14 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
   ];
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {/* Page Title */}
-      <div className="flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-zinc-200">
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-zinc-200">
         <div>
-          <div className="text-[11px] font-mono uppercase tracking-widest text-zinc-400">
-            WORKSPACE // OVERVIEW
-          </div>
-          <h1 className="text-2xl font-semibold tracking-tight text-zinc-950 mt-1">
+          <h1 className="text-xl font-semibold tracking-tight text-zinc-950">
             小程序视觉自动化测试工作台
           </h1>
-          <p className="text-sm text-zinc-500 mt-1">
+          <p className="text-xs text-zinc-500 mt-0.5">
             黑盒模拟人类视觉与触控操作，支持 USB / Wi-Fi 真机连通、双模型分角色路由与多格式测试报告导出。
           </p>
         </div>

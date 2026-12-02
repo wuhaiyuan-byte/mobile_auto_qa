@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useState } from 'react';
 import {
   Save,
   Zap,
@@ -108,31 +108,12 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ config, onSave }) => {
   const [draft, setDraft] = useState<ModelConfig>(config);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [savedSlotKey, setSavedSlotKey] = useState<string | null>(null);
   const [showKeys, setShowKeys] = useState<Record<string, boolean>>({});
   const [pingResult, setPingResult] = useState<Record<string, { ok: boolean; message: string }>>({});
   const [pinging, setPinging] = useState<Record<string, boolean>>({});
   const [envPreview, setEnvPreview] = useState<string>('');
   const [copiedEnv, setCopiedEnv] = useState(false);
-  const isFirstRender = useRef(true);
-
-  // Auto-save edits to server data/store.json (600ms debounce) so configs are NEVER lost on refresh or update
-  useEffect(() => {
-    if (isFirstRender.current) {
-      isFirstRender.current = false;
-      return;
-    }
-    const timer = setTimeout(async () => {
-      setSaving(true);
-      try {
-        await onSave(draft);
-        setSavedNotice(true);
-        setTimeout(() => setSavedNotice(false), 1500);
-      } finally {
-        setSaving(false);
-      }
-    }, 600);
-    return () => clearTimeout(timer);
-  }, [draft]);
 
   const applyPreset = (presetId: string) => {
     const found = PRESETS.find((p) => p.id === presetId);
@@ -162,11 +143,15 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ config, onSave }) => {
     }));
   };
 
-  const handleSave = async () => {
+  const handleSave = async (slotKey?: string) => {
     setSaving(true);
     try {
       await onSave(draft);
       setSavedNotice(true);
+      if (slotKey) {
+        setSavedSlotKey(slotKey);
+        setTimeout(() => setSavedSlotKey((cur) => (cur === slotKey ? null : cur)), 2000);
+      }
       setTimeout(() => setSavedNotice(false), 2000);
       const envText = await api.getModelEnvText();
       setEnvPreview(envText);
@@ -309,15 +294,26 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ config, onSave }) => {
         </div>
 
         <div className="mt-4 flex items-center justify-between gap-3">
-          <button
-            type="button"
-            disabled={!enabled || pinging[slotKey]}
-            onClick={() => handlePing(slotKey)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-zinc-300 text-xs font-medium text-zinc-700 hover:border-zinc-950 hover:text-zinc-950 disabled:opacity-40"
-          >
-            <Zap className="w-3.5 h-3.5" />
-            {pinging[slotKey] ? '检测连通性...' : '测试接口连通'}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={!enabled || pinging[slotKey]}
+              onClick={() => handlePing(slotKey)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-zinc-300 text-xs font-medium text-zinc-700 hover:border-zinc-950 hover:text-zinc-950 disabled:opacity-40"
+            >
+              <Zap className="w-3.5 h-3.5" />
+              {pinging[slotKey] ? '检测连通性...' : '测试接口连通'}
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => handleSave(slotKey)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
+            >
+              {savedSlotKey === slotKey ? <Check className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
+              {savedSlotKey === slotKey ? '已保存' : '保存'}
+            </button>
+          </div>
           {ping && (
             <span
               className={`text-xs font-mono truncate ${
@@ -334,36 +330,33 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ config, onSave }) => {
   };
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-zinc-200">
+    <div className="space-y-4">
+      {/* Compact Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-zinc-200">
         <div>
-          <div className="text-[11px] font-mono uppercase tracking-widest text-zinc-400">
-            MODELS // DUAL-ROUTING CONFIG
-          </div>
-          <h1 className="text-2xl font-semibold tracking-tight text-zinc-950 mt-1">
+          <h1 className="text-xl font-semibold tracking-tight text-zinc-950">
             双模型路由与参数配置
           </h1>
-          <p className="text-sm text-zinc-500 mt-1">
-            按 Midscene 角色拆分模型：读图校验（Insight）与精准点击（Locate）独立路由，兼顾速度、成本与坐标精度。
+          <p className="text-xs text-zinc-500 mt-0.5">
+            按 Midscene 角色拆分模型：读图校验（Insight）与精准点击（Locate）独立路由，修改后点击保存生效。
           </p>
         </div>
 
         <div className="flex items-center gap-2">
           <button
             onClick={handleExportEnv}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-zinc-300 bg-white text-xs font-medium text-zinc-700 hover:border-zinc-950"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-zinc-300 bg-white text-xs font-medium text-zinc-700 hover:border-zinc-950"
           >
             <Download className="w-3.5 h-3.5" />
             导出 .env
           </button>
           <button
-            onClick={handleSave}
+            onClick={() => handleSave()}
             disabled={saving}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
           >
             {savedNotice ? <Check className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
-            {savedNotice ? '已保存' : saving ? '保存中...' : '保存配置'}
+            {savedNotice ? '已保存' : saving ? '保存中...' : '保存全部配置'}
           </button>
         </div>
       </div>
@@ -420,9 +413,20 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ config, onSave }) => {
       {/* Runtime Options & .env Preview */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-6 bg-white border border-zinc-200 rounded-lg p-5 space-y-4">
-          <div className="flex items-center gap-2 text-sm font-semibold text-zinc-950">
-            <Sliders className="w-4 h-4" />
-            运行优化与网络代理
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-sm font-semibold text-zinc-950">
+              <Sliders className="w-4 h-4" />
+              运行优化与网络代理
+            </div>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => handleSave('options')}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-zinc-950 text-white text-[11px] font-medium hover:bg-zinc-800 disabled:opacity-50"
+            >
+              {savedSlotKey === 'options' ? <Check className="w-3 h-3" /> : <Save className="w-3 h-3" />}
+              {savedSlotKey === 'options' ? '已保存' : '保存'}
+            </button>
           </div>
 
           <label className="flex items-start gap-3 cursor-pointer">

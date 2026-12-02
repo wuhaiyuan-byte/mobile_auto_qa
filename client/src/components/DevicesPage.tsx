@@ -75,7 +75,8 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   const [detectingRes, setDetectingRes] = useState(false);
   const [settingsSavedHint, setSettingsSavedHint] = useState(false);
   const [showSettingsPanel, setShowSettingsPanel] = useState(false);
-  const [sizeMode, setSizeMode] = useState<'ppx' | 'fit'>('ppx');
+  // Default 'fit' so the entire phone screen + controls fit cleanly in one viewport
+  const [sizeMode, setSizeMode] = useState<'ppx' | 'fit'>('fit');
 
   const dragStartRef = useRef<{ x: number; y: number; clientX: number; clientY: number } | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -266,65 +267,48 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   const firstRealIp = devices.find((d) => d.mode !== 'demo' && d.ip)?.ip || '192.168.3.78';
 
   return (
-    <div className="space-y-5">
-      {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-zinc-200">
-        <div>
-          <div className="text-[11px] font-mono uppercase tracking-widest text-zinc-400">
-            DEVICES // USB · WI-FI · QR CODE PAIRING
-          </div>
-          <h1 className="text-2xl font-semibold tracking-tight text-zinc-950 mt-1">
+    <div className="space-y-4">
+      {/* Compact Header with inline ADB status pill */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-zinc-200">
+        <div className="flex items-center gap-3 flex-wrap min-w-0">
+          <h1 className="text-xl font-semibold tracking-tight text-zinc-950">
             设备连通中心
           </h1>
-          <p className="text-sm text-zinc-500 mt-1">
-            支持扫码极速配对、6 位配对码、Wi-Fi 直连与 USB 数据线；已添加设备离线后可一键免配对重连。
-          </p>
+          <span
+            title={adbVersion || 'ADB 状态'}
+            className={`inline-flex items-center gap-1.5 text-[10px] font-mono px-2 py-0.5 rounded ${
+              adbInstalled ? 'bg-zinc-950 text-white' : 'bg-zinc-100 text-zinc-600 border border-zinc-300'
+            }`}
+          >
+            <Terminal className="w-3 h-3" />
+            {adbInstalled ? 'ADB ONLINE' : 'DEMO MODE'}
+          </span>
+          {feedback && (
+            <span className="text-xs font-mono px-2 py-0.5 rounded bg-zinc-100 border border-zinc-300 text-zinc-800 truncate max-w-md">
+              {feedback.text}
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
           <button
             onClick={() => setWizardOpen(true)}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 transition-colors"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 transition-colors"
           >
-            <Plus className="w-4 h-4" />
+            <Plus className="w-3.5 h-3.5" />
             新增测试设备
           </button>
           <button
             onClick={() => onRefresh()}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md border border-zinc-300 bg-white text-xs font-medium text-zinc-800 hover:border-zinc-950 transition-colors"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-zinc-300 bg-white text-xs font-medium text-zinc-800 hover:border-zinc-950 transition-colors"
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            刷新状态
+            刷新
           </button>
         </div>
       </div>
 
-      {/* ADB Status + Feedback */}
-      <div className="bg-white border border-zinc-200 rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-8 h-8 rounded-md bg-zinc-100 border border-zinc-200 flex items-center justify-center shrink-0">
-            <Terminal className="w-4 h-4 text-zinc-800" />
-          </div>
-          <div className="text-xs text-zinc-600 truncate">
-            <span className="font-medium text-zinc-950">ADB 状态：</span>
-            <span className="font-mono">{adbInstalled ? adbVersion || 'READY' : '未安装'}</span>
-            {feedback && (
-              <span className="ml-3 px-2 py-0.5 rounded bg-zinc-100 border border-zinc-300 font-mono text-zinc-900">
-                {feedback.text}
-              </span>
-            )}
-          </div>
-        </div>
-        <span
-          className={`text-[10px] font-mono px-2 py-0.5 rounded shrink-0 ${
-            adbInstalled ? 'bg-zinc-950 text-white' : 'bg-zinc-100 text-zinc-600 border border-zinc-300'
-          }`}
-        >
-          {adbInstalled ? 'ADB ONLINE' : 'DEMO READY'}
-        </span>
-      </div>
-
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         {/* Left: Clean Device Roster */}
         <div className="xl:col-span-6 bg-white border border-zinc-200 rounded-lg p-5 space-y-4">
           <div className="flex items-center justify-between">
@@ -708,7 +692,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                           aspectRatio: `${settings.screenWidth} / ${settings.screenHeight}`,
                         }
                       : {
-                          height: '72vh',
+                          height: '65vh',
                           maxWidth: '100%',
                           aspectRatio: `${settings.screenWidth} / ${settings.screenHeight}`,
                         }
