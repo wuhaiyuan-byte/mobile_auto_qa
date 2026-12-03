@@ -16,6 +16,7 @@ const QRCode = require('qrcode');
 const { WebSocketServer } = require('ws');
 const { readStore, writeStore } = require('./store');
 const adb = require('./adb');
+const iosWda = require('./iosWda');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
 const { runNativeLiveTest, normalizeChatEndpoint, postJsonIpv4 } = require('./visionRunner');
 const { isScrcpyAvailable, subscribeScrcpyH264, attachScrcpyWebSocket, cleanupAllScrcpy } = require('./scrcpyStream');
@@ -170,14 +171,17 @@ function buildMidsceneYaml(suite, deviceSerial, modelConfig, options = {}) {
   const deepThink = opts.deepThink !== false;
   const replanningCycleLimit = Math.max(10, Math.min(60, Number(opts.replanningCycleLimit) || 30));
 
-  const flow = (suite.steps || []).map((st) => {
-    if (st.type === 'runAdbShell') return { runAdbShell: st.content };
-    if (st.type === 'sleep') return { sleep: Math.max(100, Number(st.content) || 2000) };
-    if (st.type === 'aiWaitFor') return { aiWaitFor: st.content, timeout: 15000 };
-    if (st.type === 'aiAssert') return { aiAssert: st.content };
-    if (st.type === 'aiQuery') return { aiQuery: st.content };
-    return deepThink ? { ai: st.content, deepThink: true } : { ai: st.content };
-  });
+  const isIos = includeDevice && iosWda.isIosSerial(deviceSerial);
+  const flow = (suite.steps || [])
+    .filter((st) => !(isIos && st.type === 'runAdbShell'))
+    .map((st) => {
+      if (st.type === 'runAdbShell') return { runAdbShell: st.content };
+      if (st.type === 'sleep') return { sleep: Math.max(100, Number(st.content) || 2000) };
+      if (st.type === 'aiWaitFor') return { aiWaitFor: st.content, timeout: 15000 };
+      if (st.type === 'aiAssert') return { aiAssert: st.content };
+      if (st.type === 'aiQuery') return { aiQuery: st.content };
+      return deepThink ? { ai: st.content, deepThink: true } : { ai: st.content };
+    });
 
   const actionContext =
     typeof suite.aiActionContext === 'string'
@@ -190,14 +194,27 @@ function buildMidsceneYaml(suite, deviceSerial, modelConfig, options = {}) {
     ...(enableCache ? { cache: { id: suite.id || 'default-suite', strategy: 'read-write' } } : {}),
   };
 
+  let deviceBlock = {};
+  if (includeDevice) {
+    if (isIos) {
+      const { host, wdaPort } = iosWda.parseIosSerial(deviceSerial);
+      deviceBlock = {
+        ios: {
+          wdaHost: host,
+          wdaPort,
+        },
+      };
+    } else {
+      deviceBlock = {
+        android: {
+          deviceId: deviceSerial || 'YOUR_DEVICE_ID',
+        },
+      };
+    }
+  }
+
   const doc = {
-    ...(includeDevice
-      ? {
-          android: {
-            deviceId: deviceSerial || 'YOUR_DEVICE_ID',
-          },
-        }
-      : {}),
+    ...deviceBlock,
     agent: agentBlock,
     tasks: [
       {
@@ -480,16 +497,29 @@ app.get('/api/devices', async (_req, res) => {
   }
   if (storeDirty) writeStore(store);
 
-  const saved = (store.savedDevices || []).map((d) => {
-    const live = liveMap.get(d.serial) || liveByCanonical.get(d.mdnsInstance || getCanonicalKey(d.serial));
-    const devSettings = d.mode === 'demo' ? null : findReusableDeviceSettings(store, d.serial);
-    return {
-      ...d,
-      online: d.mode === 'demo' ? true : live?.state === 'device',
-      state: d.mode === 'demo' ? 'demo' : live?.state || 'offline',
-      keepAlive: Boolean(devSettings?.keepAlive),
-    };
-  });
+  const saved = await Promise.all(
+    (store.savedDevices || []).map(async (d) => {
+      if (d.mode === 'ios-wda' || iosWda.isIosSerial(d.serial)) {
+        const { host, wdaPort } = iosWda.parseIosSerial(d.serial);
+        const st = await iosWda.checkWdaStatus(d.ip || host, d.port || wdaPort, 1800);
+        return {
+          ...d,
+          mode: 'ios-wda',
+          online: Boolean(st.online),
+          state: st.online ? 'device' : 'offline',
+          keepAlive: false,
+        };
+      }
+      const live = liveMap.get(d.serial) || liveByCanonical.get(d.mdnsInstance || getCanonicalKey(d.serial));
+      const devSettings = d.mode === 'demo' ? null : findReusableDeviceSettings(store, d.serial);
+      return {
+        ...d,
+        online: d.mode === 'demo' ? true : live?.state === 'device',
+        state: d.mode === 'demo' ? 'demo' : live?.state || 'offline',
+        keepAlive: Boolean(devSettings?.keepAlive),
+      };
+    })
+  );
 
   const savedCanonical = new Set(
     saved.map((s) => (s.mode === 'demo' ? s.id : s.mdnsInstance || getCanonicalKey(s.serial)))
@@ -518,6 +548,19 @@ app.get('/api/devices', async (_req, res) => {
 
 app.post('/api/devices/reconnect', async (req, res) => {
   const { serial, ip, port, mdnsInstance } = req.body || {};
+  if (iosWda.isIosSerial(serial)) {
+    const parsed = iosWda.parseIosSerial(serial);
+    const host = ip || parsed.host;
+    const wdaPort = Number(port) || parsed.wdaPort || 8100;
+    const st = await iosWda.checkWdaStatus(host, wdaPort, 3000);
+    return res.json({
+      ok: st.online,
+      serial: iosWda.makeIosSerial(host, wdaPort),
+      message: st.online
+        ? `iOS WDA 在线 (${host}:${wdaPort} · iOS ${st.osVersion || ''})`
+        : `无法连接 iOS WDA (${host}:${wdaPort})，请确认 Xcode 中 WebDriverAgentRunner 正在运行`,
+    });
+  }
   const mdns = await adb.listMdnsServices();
   const connectable = (mdns.services || []).filter((s) => s.isConnectable);
   const storeForCheck = readStore();
@@ -686,6 +729,7 @@ function saveConfirmedDeviceToStore(device) {
     existing.mode = device.mode || existing.mode;
     existing.ip = device.ip || existing.ip;
     existing.port = device.port ?? existing.port;
+    if (device.mjpegPort) existing.mjpegPort = device.mjpegPort;
     existing.mdnsInstance = device.mdnsInstance || existing.mdnsInstance;
     record = existing;
   } else {
@@ -696,8 +740,12 @@ function saveConfirmedDeviceToStore(device) {
       mode: device.mode || 'wifi',
       ip: device.ip || '',
       port: device.port ?? null,
+      ...(device.mjpegPort ? { mjpegPort: device.mjpegPort } : {}),
       mdnsInstance: device.mdnsInstance || '',
-      note: '通过新增设备向导添加，离线后可一键免配对重连',
+      note:
+        device.mode === 'ios-wda'
+          ? 'iOS 无线 WDA 设备，通过局域网 8100/9100 端口实时投屏与控制'
+          : '通过新增设备向导添加，离线后可一键免配对重连',
       createdAt: new Date().toISOString(),
     };
     store.savedDevices.unshift(record);
@@ -705,12 +753,14 @@ function saveConfirmedDeviceToStore(device) {
 
   if (device.screenWidth && device.screenHeight) {
     const prevSettings = findReusableDeviceSettings(store, device.serial) || {};
+    const isIos = device.mode === 'ios-wda' || iosWda.isIosSerial(device.serial);
     store.deviceSettings[device.serial] = {
       streamWidth: 480,
       streamFps: 30,
       streamBitrate: 2000000,
-      streamMode: 'scrcpy',
+      streamMode: isIos ? 'mjpeg' : 'scrcpy',
       ...prevSettings,
+      ...(isIos ? { streamMode: 'mjpeg', userPinnedMode: true } : {}),
       screenWidth: device.screenWidth,
       screenHeight: device.screenHeight,
       density: device.density || prevSettings.density || 480,
@@ -726,6 +776,40 @@ function saveConfirmedDeviceToStore(device) {
   writeStore(store);
   return record;
 }
+
+app.post('/api/devices/connect-ios', async (req, res) => {
+  const { host, wdaPort = 8100, mjpegPort = 9100, name, save = false } = req.body || {};
+  const cleanHost = String(host || '').trim();
+  const portNum = Number(wdaPort) || 8100;
+  const mjpegNum = Number(mjpegPort) || 9100;
+  if (!cleanHost) {
+    return res.json({ ok: false, message: '请输入 iPhone 或 Mac 的局域网 IP 地址' });
+  }
+  try {
+    const info = await iosWda.getIosDeviceInfo(cleanHost, portNum, mjpegNum);
+    if (save) {
+      saveConfirmedDeviceToStore({
+        ...info,
+        name: name?.trim() || info.displayName,
+        mode: 'ios-wda',
+        ip: cleanHost,
+        port: portNum,
+        mjpegPort: mjpegNum,
+      });
+    }
+    res.json({
+      ok: true,
+      device: info,
+      message: `已连通 iOS WDA：${info.displayName} (${cleanHost}:${portNum})`,
+    });
+  } catch (err) {
+    res.json({
+      ok: false,
+      device: null,
+      message: `连接 WDA 失败 (${cleanHost}:${portNum})：${err.message}`,
+    });
+  }
+});
 
 app.post('/api/devices/confirm-add', async (req, res) => {
   const payload = req.body || {};
@@ -970,12 +1054,17 @@ function findReusableDeviceSettings(store, serial) {
 async function getOrInitDeviceSettings(serial) {
   const store = readStore();
   if (!store.deviceSettings) store.deviceSettings = {};
+  const isIos = iosWda.isIosSerial(serial);
   const existing = findReusableDeviceSettings(store, serial);
   if (existing) {
     let dirty = false;
-    // Upgrade legacy default 'mjpeg' entries to 'scrcpy' unless the user explicitly pinned a mode
-    if (!serial.startsWith('DEMO-') && existing.streamMode === 'mjpeg' && !existing.userPinnedMode) {
+    // Upgrade legacy default 'mjpeg' entries to 'scrcpy' on Android unless user explicitly pinned a mode
+    if (!isIos && !serial.startsWith('DEMO-') && existing.streamMode === 'mjpeg' && !existing.userPinnedMode) {
       existing.streamMode = 'scrcpy';
+      dirty = true;
+    }
+    if (isIos && existing.streamMode === 'scrcpy') {
+      existing.streamMode = 'mjpeg';
       dirty = true;
     }
     if (!store.deviceSettings[serial]) {
@@ -983,24 +1072,39 @@ async function getOrInitDeviceSettings(serial) {
       dirty = true;
     }
     if (!existing.density) {
-      const detected = await adb.getScreenSize(serial);
-      existing.density = detected.density || 480;
+      if (isIos) {
+        existing.density = 480;
+      } else {
+        const detected = await adb.getScreenSize(serial);
+        existing.density = detected.density || 480;
+      }
       store.deviceSettings[serial] = existing;
       dirty = true;
     }
     if (dirty) writeStore(store);
     return existing;
   }
-  const detected = await adb.getScreenSize(serial);
+  let detected = { width: 1080, height: 2400, density: 480 };
+  if (isIos) {
+    try {
+      const { host, wdaPort } = iosWda.parseIosSerial(serial);
+      const info = await iosWda.getIosDeviceInfo(host, wdaPort);
+      detected = { width: info.screenWidth, height: info.screenHeight, density: info.density };
+    } catch {
+      detected = { width: 390, height: 844, density: 480 };
+    }
+  } else {
+    detected = await adb.getScreenSize(serial);
+  }
   const defaults = {
-    screenWidth: detected.width || 1080,
-    screenHeight: detected.height || 2400,
+    screenWidth: detected.width || (isIos ? 390 : 1080),
+    screenHeight: detected.height || (isIos ? 844 : 2400),
     density: detected.density || 480,
     streamWidth: 480,
     streamFps: 30,
     streamBitrate: 2000000,
-    streamMode: serial.startsWith('DEMO-') ? 'snapshot' : 'scrcpy',
-    userPinnedMode: false,
+    streamMode: serial.startsWith('DEMO-') ? 'snapshot' : isIos ? 'mjpeg' : 'scrcpy',
+    userPinnedMode: isIos,
   };
   store.deviceSettings[serial] = defaults;
   writeStore(store);
@@ -1035,8 +1139,27 @@ app.put('/api/devices/:serial/settings', async (req, res) => {
 
 app.post('/api/devices/:serial/detect-resolution', async (req, res) => {
   const serial = req.params.serial;
-  const detected = await adb.getScreenSize(serial);
   const current = await getOrInitDeviceSettings(serial);
+  if (iosWda.isIosSerial(serial)) {
+    try {
+      const { host, wdaPort } = iosWda.parseIosSerial(serial);
+      const info = await iosWda.getIosDeviceInfo(host, wdaPort);
+      const next = {
+        ...current,
+        screenWidth: info.screenWidth,
+        screenHeight: info.screenHeight,
+        density: info.density || 480,
+      };
+      const store = readStore();
+      if (!store.deviceSettings) store.deviceSettings = {};
+      store.deviceSettings[serial] = next;
+      writeStore(store);
+      return res.json({ ok: true, settings: next });
+    } catch {
+      return res.json({ ok: false, settings: current });
+    }
+  }
+  const detected = await adb.getScreenSize(serial);
   const next = {
     ...current,
     screenWidth: detected.width,
@@ -1112,6 +1235,54 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
   const serial = req.params.serial;
   if (serial.startsWith('DEMO-')) {
     return res.status(400).json({ error: 'Demo device uses snapshot mode' });
+  }
+
+  // iOS WDA native MJPEG proxy (port 9100 with automatic /screenshot polling fallback)
+  if (iosWda.isIosSerial(serial)) {
+    const prevIos = activeStreams.get(serial);
+    if (prevIos) {
+      try { prevIos.cleanup(); } catch {}
+      activeStreams.delete(serial);
+    }
+    const { host, wdaPort } = iosWda.parseIosSerial(serial);
+    const store = readStore();
+    const savedIos = (store.savedDevices || []).find((d) => d.serial === serial);
+    const mjpegPort = Number(savedIos?.mjpegPort) || 9100;
+
+    res.writeHead(200, {
+      'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      Pragma: 'no-cache',
+      Connection: 'close',
+    });
+    res.flushHeaders();
+
+    const cachedJpeg = lastJpegCache.get(serial);
+    if (cachedJpeg && cachedJpeg.buffer && cachedJpeg.buffer.length > 0 && Date.now() - cachedJpeg.ts < 60000) {
+      try {
+        res.write(
+          `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${cachedJpeg.buffer.length}\r\n\r\n`
+        );
+        res.write(cachedJpeg.buffer);
+        res.write('\r\n');
+      } catch {}
+    }
+
+    const stopIos = iosWda.startIosMjpegProxy(host, mjpegPort, wdaPort, res, (frame) => {
+      lastJpegCache.set(serial, { buffer: frame, ts: Date.now() });
+    });
+    const cleanupIos = () => {
+      stopIos();
+      if (activeStreams.get(serial)?.cleanup === cleanupIos) {
+        activeStreams.delete(serial);
+      }
+    };
+    activeStreams.set(serial, { cleanup: cleanupIos });
+    req.on('close', cleanupIos);
+    req.on('error', cleanupIos);
+    res.on('close', cleanupIos);
+    res.on('error', cleanupIos);
+    return;
   }
 
   // HARD SINGLETON: immediately terminate any previous MJPEG stream on this device
@@ -1359,6 +1530,16 @@ app.get('/api/devices/:serial/screenshot', async (req, res) => {
       return res.send(cached.buffer);
     }
   }
+  if (iosWda.isIosSerial(serial)) {
+    const { host, wdaPort } = iosWda.parseIosSerial(serial);
+    const snap = await iosWda.captureIosScreenshot(host, wdaPort);
+    if (!snap.ok) {
+      return res.status(502).json({ ok: false, error: snap.error });
+    }
+    res.setHeader('Content-Type', snap.contentType);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.send(snap.buffer);
+  }
   const snap = await adb.captureScreenshot(serial);
   if (!snap.ok) {
     return res.status(502).json({ ok: false, error: snap.error });
@@ -1388,6 +1569,11 @@ app.post('/api/devices/:serial/action', async (req, res) => {
       demoState.lastAction = labelMap[action.type] || `执行动作: ${action.type}`;
     }
     return res.json({ ok: true, message: demoState.lastAction });
+  }
+  if (iosWda.isIosSerial(serial)) {
+    const { host, wdaPort } = iosWda.parseIosSerial(serial);
+    const result = await iosWda.performIosAction(host, wdaPort, action);
+    return res.json(result);
   }
   const result = await adb.performDeviceAction(serial, action);
   res.json(result);

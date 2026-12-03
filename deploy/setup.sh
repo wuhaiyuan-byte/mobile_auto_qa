@@ -66,7 +66,7 @@ if [ ! -f package.json ]; then
   npm init -y >/dev/null
 fi
 PUPPETEER_SKIP_DOWNLOAD=true PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
-  npm install --registry="${NPM_REGISTRY}" @midscene/cli @midscene/android
+  npm install --registry="${NPM_REGISTRY}" @midscene/cli @midscene/android @midscene/ios
 echo "    Midscene CLI 版本: $(./node_modules/.bin/midscene --version)"
 
 # 6. 安装前后端依赖并构建前端

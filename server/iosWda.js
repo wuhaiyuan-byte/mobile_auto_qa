@@ -1,0 +1,438 @@
+const http = require('http');
+
+const wdaSessionCache = new Map(); // "host:port" -> { sessionId, width, height, scale, updatedAt }
+
+function isIosSerial(serial) {
+  return String(serial || '').startsWith('ios://');
+}
+
+function parseIosSerial(serial) {
+  const raw = String(serial || '').replace(/^ios:\/\//, '').trim();
+  const [hostPart, portPart] = raw.split(':');
+  return {
+    host: (hostPart || '').trim(),
+    wdaPort: Number(portPart) || 8100,
+  };
+}
+
+function makeIosSerial(host, wdaPort = 8100) {
+  return `ios://${String(host || '').trim()}:${Number(wdaPort) || 8100}`;
+}
+
+function wdaRequest(host, port, method, reqPath, body = null, timeout = 5000) {
+  return new Promise((resolve) => {
+    const payload = body ? JSON.stringify(body) : null;
+    const headers = { Accept: 'application/json' };
+    if (payload) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(payload);
+    }
+
+    const req = http.request(
+      {
+        hostname: host,
+        port: Number(port) || 8100,
+        path: reqPath,
+        method,
+        family: 4,
+        timeout,
+        headers,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try { json = JSON.parse(text); } catch {}
+          resolve({
+            ok: res.statusCode >= 200 && res.statusCode < 300,
+            status: res.statusCode || 0,
+            text,
+            json,
+          });
+        });
+      }
+    );
+
+    req.on('timeout', () => req.destroy(new Error(`WDA 请求超时 (${timeout}ms)`)));
+    req.on('error', (err) => {
+      resolve({ ok: false, status: 0, text: '', json: null, error: err.message });
+    });
+
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+async function checkWdaStatus(host, wdaPort = 8100, timeout = 2500) {
+  const res = await wdaRequest(host, wdaPort, 'GET', '/status', null, timeout);
+  if (!res.ok || !res.json) {
+    return {
+      ok: false,
+      online: false,
+      error: res.error || `无法连接 WDA (${host}:${wdaPort})`,
+    };
+  }
+  const val = res.json.value || {};
+  const osInfo = val.os || {};
+  return {
+    ok: true,
+    online: true,
+    osName: osInfo.name || 'iOS',
+    osVersion: osInfo.version || '',
+    iosIp: val.ios?.ip || host,
+    sessionId: res.json.sessionId || null,
+    buildTime: val.build?.time || '',
+    raw: res.json,
+  };
+}
+
+async function ensureWdaSession(host, wdaPort = 8100) {
+  const key = `${host}:${wdaPort}`;
+  const cached = wdaSessionCache.get(key);
+  if (cached && cached.sessionId && Date.now() - cached.updatedAt < 180000) {
+    return cached;
+  }
+
+  // First check /status for an active sessionId
+  const status = await checkWdaStatus(host, wdaPort, 3000);
+  if (!status.ok) {
+    wdaSessionCache.delete(key);
+    throw new Error(status.error || 'WDA 未响应');
+  }
+
+  let sessionId = status.sessionId;
+  if (!sessionId) {
+    const created = await wdaRequest(
+      host,
+      wdaPort,
+      'POST',
+      '/session',
+      { capabilities: { alwaysMatch: {} } },
+      6000
+    );
+    sessionId = created.json?.sessionId || created.json?.value?.sessionId || null;
+  }
+
+  if (!sessionId) {
+    throw new Error('WDA 创建会话失败，请确认 iPhone 已解锁且 WDA 正常运行');
+  }
+
+  // Query logical screen size & scale + tune MJPEG quality/scaling to reduce iPhone heat
+  let width = 390;
+  let height = 844;
+  let scale = 3;
+
+  const [winRes, screenRes] = await Promise.all([
+    wdaRequest(host, wdaPort, 'GET', `/session/${sessionId}/window/size`, null, 3000),
+    wdaRequest(host, wdaPort, 'GET', `/session/${sessionId}/wda/screen`, null, 3000),
+  ]);
+
+  if (winRes.ok && winRes.json?.value?.width && winRes.json?.value?.height) {
+    width = Number(winRes.json.value.width);
+    height = Number(winRes.json.value.height);
+  }
+  if (screenRes.ok && screenRes.json?.value?.scale) {
+    scale = Number(screenRes.json.value.scale) || 3;
+  }
+
+  // Apply balanced MJPEG streaming settings (fire-and-forget)
+  wdaRequest(
+    host,
+    wdaPort,
+    'POST',
+    `/session/${sessionId}/appium/settings`,
+    {
+      settings: {
+        mjpegServerScreenshotQuality: 45,
+        mjpegScalingFactor: 50,
+        mjpegServerFramerate: 20,
+      },
+    },
+    3000
+  ).catch(() => {});
+
+  const info = { sessionId, width, height, scale, updatedAt: Date.now() };
+  wdaSessionCache.set(key, info);
+  return info;
+}
+
+async function getIosDeviceInfo(host, wdaPort = 8100, mjpegPort = 9100) {
+  const status = await checkWdaStatus(host, wdaPort, 3500);
+  if (!status.ok) {
+    throw new Error(status.error || `无法连接 WDA (${host}:${wdaPort})`);
+  }
+
+  let width = 390;
+  let height = 844;
+  let scale = 3;
+  try {
+    const sess = await ensureWdaSession(host, wdaPort);
+    width = sess.width;
+    height = sess.height;
+    scale = sess.scale;
+  } catch {}
+
+  const ver = status.osVersion ? `iOS ${status.osVersion}` : 'iOS';
+  return {
+    serial: makeIosSerial(host, wdaPort),
+    model: 'iPhone',
+    brand: 'Apple',
+    displayName: `iPhone (${ver})`,
+    androidVersion: ver,
+    screenWidth: width,
+    screenHeight: height,
+    density: Math.round(scale * 160),
+    mode: 'ios-wda',
+    ip: host,
+    port: Number(wdaPort) || 8100,
+    mjpegPort: Number(mjpegPort) || 9100,
+  };
+}
+
+async function captureIosScreenshot(host, wdaPort = 8100) {
+  const res = await wdaRequest(host, wdaPort, 'GET', '/screenshot', null, 6000);
+  if (!res.ok || !res.json?.value) {
+    return { ok: false, error: res.error || 'iOS WDA 截屏失败' };
+  }
+  try {
+    const buf = Buffer.from(String(res.json.value), 'base64');
+    return { ok: true, buffer: buf, contentType: 'image/png' };
+  } catch (err) {
+    return { ok: false, error: `iOS 截屏解码失败: ${err.message}` };
+  }
+}
+
+async function performIosAction(host, wdaPort = 8100, action = {}) {
+  try {
+    if (action.type === 'home') {
+      const r = await wdaRequest(host, wdaPort, 'POST', '/wda/homescreen', {}, 5000);
+      return { ok: r.ok, message: r.ok ? '已返回 iPhone 主屏幕' : r.error || '返回桌面失败' };
+    }
+    if (action.type === 'wakeup') {
+      const r = await wdaRequest(host, wdaPort, 'POST', '/wda/unlock', {}, 5000);
+      return { ok: r.ok, message: r.ok ? '已尝试唤醒/解锁 iPhone' : r.error || '唤醒失败' };
+    }
+
+    const sess = await ensureWdaSession(host, wdaPort);
+    const sid = sess.sessionId;
+
+    if (action.type === 'launch_wechat') {
+      const r = await wdaRequest(
+        host,
+        wdaPort,
+        'POST',
+        `/session/${sid}/wda/apps/launch`,
+        { bundleId: 'com.tencent.xin' },
+        6000
+      );
+      return { ok: r.ok, message: r.ok ? '已拉起微信 (iOS)' : r.error || '拉起微信失败' };
+    }
+
+    if (action.type === 'tap') {
+      const x = Math.round(Number(action.x));
+      const y = Math.round(Number(action.y));
+      const r = await wdaRequest(
+        host,
+        wdaPort,
+        'POST',
+        `/session/${sid}/actions`,
+        {
+          actions: [
+            {
+              type: 'pointer',
+              id: 'finger1',
+              parameters: { pointerType: 'touch' },
+              actions: [
+                { type: 'pointerMove', duration: 0, x, y },
+                { type: 'pointerDown', button: 0 },
+                { type: 'pause', duration: 60 },
+                { type: 'pointerUp', button: 0 },
+              ],
+            },
+          ],
+        },
+        5000
+      );
+      return { ok: r.ok, message: r.ok ? `iOS 点击 (${x}, ${y})` : r.error || '点击失败' };
+    }
+
+    if (action.type === 'swipe' || action.type === 'back') {
+      const x1 = action.type === 'back' ? 8 : Math.round(Number(action.x1));
+      const y1 = action.type === 'back' ? Math.round(sess.height * 0.5) : Math.round(Number(action.y1));
+      const x2 = action.type === 'back' ? Math.round(sess.width * 0.7) : Math.round(Number(action.x2));
+      const y2 = action.type === 'back' ? y1 : Math.round(Number(action.y2));
+      const duration = Math.max(120, Math.min(1000, Math.round(Number(action.duration) || 260)));
+
+      const r = await wdaRequest(
+        host,
+        wdaPort,
+        'POST',
+        `/session/${sid}/actions`,
+        {
+          actions: [
+            {
+              type: 'pointer',
+              id: 'finger1',
+              parameters: { pointerType: 'touch' },
+              actions: [
+                { type: 'pointerMove', duration: 0, x: x1, y: y1 },
+                { type: 'pointerDown', button: 0 },
+                { type: 'pointerMove', duration, origin: 'viewport', x: x2, y: y2 },
+                { type: 'pointerUp', button: 0 },
+              ],
+            },
+          ],
+        },
+        5000
+      );
+      return {
+        ok: r.ok,
+        message: r.ok
+          ? action.type === 'back'
+            ? '已执行 iOS 左缘右滑返回'
+            : `iOS 滑动 (${x1}, ${y1}) → (${x2}, ${y2})`
+          : r.error || '滑动失败',
+      };
+    }
+
+    return { ok: false, message: `暂不支持的 iOS 操作: ${action.type}` };
+  } catch (err) {
+    wdaSessionCache.delete(`${host}:${wdaPort}`);
+    return { ok: false, message: err.message || 'iOS 操作失败' };
+  }
+}
+
+/**
+ * Proxy WDA's built-in MJPEG server (default port 9100) directly to the browser.
+ * Returns a cleanup() function.
+ */
+function startIosMjpegProxy(host, mjpegPort, wdaPort, res, onJpegFrame) {
+  let closed = false;
+  let upReq = null;
+  let pollTimer = null;
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (upReq) {
+      try { upReq.destroy(); } catch {}
+      upReq = null;
+    }
+    try {
+      if (!res.writableEnded) res.end();
+    } catch {}
+  };
+
+  // Fallback: poll WDA /screenshot if port 9100 is not reachable
+  const startScreenshotPoll = () => {
+    if (closed) return;
+    const tick = async () => {
+      if (closed || res.writableEnded) return;
+      const snap = await captureIosScreenshot(host, wdaPort);
+      if (!closed && !res.writableEnded && snap.ok && snap.buffer && !res.writableNeedDrain) {
+        try {
+          res.write(
+            `--frame\r\nContent-Type: image/png\r\nContent-Length: ${snap.buffer.length}\r\n\r\n`
+          );
+          res.write(snap.buffer);
+          res.write('\r\n');
+        } catch {
+          cleanup();
+          return;
+        }
+      }
+      if (!closed) pollTimer = setTimeout(tick, 350);
+    };
+    tick();
+  };
+
+  // Primary: connect directly to WDA MJPEG port (9100)
+  upReq = http.request(
+    {
+      hostname: host,
+      port: Number(mjpegPort) || 9100,
+      path: '/',
+      method: 'GET',
+      family: 4,
+      timeout: 5000,
+    },
+    (upRes) => {
+      if (upRes.statusCode !== 200) {
+        upRes.resume();
+        startScreenshotPoll();
+        return;
+      }
+      let buf = Buffer.alloc(0);
+      const SOI = Buffer.from([0xff, 0xd8]);
+      const EOI = Buffer.from([0xff, 0xd9]);
+
+      upRes.on('data', (chunk) => {
+        if (closed || res.writableEnded) return;
+        buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+        if (buf.length > 3 * 1024 * 1024) {
+          buf = Buffer.alloc(0);
+          return;
+        }
+        let start = buf.indexOf(SOI);
+        while (start !== -1) {
+          const end = buf.indexOf(EOI, start + 2);
+          if (end === -1) break;
+          const frame = buf.subarray(start, end + 2);
+          buf = buf.subarray(end + 2);
+          if (onJpegFrame) {
+            try { onJpegFrame(Buffer.from(frame)); } catch {}
+          }
+          if (!closed && !res.writableEnded && !res.writableNeedDrain) {
+            try {
+              res.write(
+                `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`
+              );
+              res.write(frame);
+              res.write('\r\n');
+            } catch {
+              cleanup();
+              return;
+            }
+          }
+          start = buf.indexOf(SOI);
+        }
+      });
+
+      upRes.on('end', () => {
+        if (!closed) startScreenshotPoll();
+      });
+      upRes.on('error', () => {
+        if (!closed) startScreenshotPoll();
+      });
+    }
+  );
+
+  upReq.on('timeout', () => {
+    try { upReq.destroy(); } catch {}
+    if (!closed) startScreenshotPoll();
+  });
+  upReq.on('error', () => {
+    if (!closed) startScreenshotPoll();
+  });
+  upReq.end();
+
+  return cleanup;
+}
+
+module.exports = {
+  isIosSerial,
+  parseIosSerial,
+  makeIosSerial,
+  checkWdaStatus,
+  ensureWdaSession,
+  getIosDeviceInfo,
+  captureIosScreenshot,
+  performIosAction,
+  startIosMjpegProxy,
+};

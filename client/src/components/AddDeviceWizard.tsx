@@ -15,7 +15,7 @@ import {
 import { api } from '../api';
 import type { ConnectedDeviceInfo, DeviceItem } from '../types';
 
-type ConnectMethod = 'qr' | 'pair' | 'wifi' | 'usb';
+type ConnectMethod = 'qr' | 'pair' | 'wifi' | 'usb' | 'ios';
 
 interface AddDeviceWizardProps {
   open: boolean;
@@ -48,6 +48,10 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
 
   // Step 2 states: Wi-Fi direct
   const [wifiEndpoint, setWifiEndpoint] = useState<string>(`${defaultIp}:5555`);
+
+  // Step 2 states: iOS WDA
+  const [iosEndpoint, setIosEndpoint] = useState<string>(`${defaultIp}:8100`);
+  const [iosMjpegPort, setIosMjpegPort] = useState<string>('9100');
 
   // Step 2 states: USB
   const [usbDevices, setUsbDevices] = useState<ConnectedDeviceInfo[]>([]);
@@ -235,6 +239,36 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
     }
   };
 
+  const handleIosWdaSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    const { ip, port } = parseHostPort(iosEndpoint, 8100);
+    if (!ip) {
+      setErrorMsg('请填写 iPhone 或 Mac 的局域网 IP:8100，例如 192.168.3.90:8100');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.connectIosWda({
+        host: ip,
+        wdaPort: port || 8100,
+        mjpegPort: Number(iosMjpegPort) || 9100,
+        save: false,
+      });
+      if (!res.ok || !res.device) {
+        setErrorMsg(res.message || '连接 iOS WDA 失败，请确认 Xcode 中的 WebDriverAgentRunner 正在运行');
+        return;
+      }
+      setConfirmedInfo(res.device);
+      setCustomName(res.device.displayName);
+      setStep(3);
+    } catch (err: any) {
+      setErrorMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleFinalConfirmAdd = async () => {
     if (!confirmedInfo) return;
     setBusy(true);
@@ -270,7 +304,7 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
             <div className="text-[10px] font-mono uppercase tracking-widest text-zinc-400">
               ADD DEVICE MODE // 新增测试设备向导
             </div>
-            <h2 className="text-base font-semibold mt-0.5">添加新的 Android 测试机</h2>
+            <h2 className="text-base font-semibold mt-0.5">添加测试机（Android / iOS）</h2>
           </div>
           <button
             onClick={() => {
@@ -391,6 +425,31 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
                   </div>
                   <div className="text-xs text-zinc-500 mt-1 leading-relaxed">
                     手机通过 USB 线直连服务器，自动扫描已授权设备并直接添加。
+                  </div>
+                </button>
+
+                <button
+                  onClick={() => handleChooseMethod('ios')}
+                  className="sm:col-span-2 text-left p-4 rounded-lg border border-zinc-300 bg-white hover:border-zinc-950 transition-colors group"
+                >
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-md bg-zinc-950 text-white flex items-center justify-center">
+                        <Smartphone className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <div className="text-sm font-semibold text-zinc-950 flex items-center gap-2">
+                          iOS 无线 WDA 连接
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-100 border border-zinc-300 text-zinc-700">
+                            iPhone / iPad
+                          </span>
+                        </div>
+                        <div className="text-xs text-zinc-500 mt-0.5">
+                          通过局域网 WebDriverAgent（默认 8100 控制 + 9100 投屏）无线接入 iPhone，复用全部测试用例。
+                        </div>
+                      </div>
+                    </div>
+                    <ArrowRight className="w-4 h-4 text-zinc-400 group-hover:text-zinc-950 shrink-0" />
                   </div>
                 </button>
               </div>
@@ -603,6 +662,50 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
                 </div>
               )}
 
+              {/* 2E: iOS WDA */}
+              {method === 'ios' && (
+                <form onSubmit={handleIosWdaSubmit} className="space-y-4">
+                  <div className="p-3 rounded-lg bg-zinc-50 border border-zinc-200 text-xs text-zinc-600 leading-relaxed">
+                    请先用 Mac + Xcode 在 iPhone 上运行 <strong>WebDriverAgentRunner (⌘+U)</strong>，确认控制台打印出{' '}
+                    <code className="font-mono text-zinc-900">http://&lt;iPhone_IP&gt;:8100</code> 后，在下方填入地址即可无线连通。
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-medium text-zinc-700 mb-1">
+                        WDA 控制地址（IP:端口）
+                      </label>
+                      <input
+                        value={iosEndpoint}
+                        onChange={(e) => setIosEndpoint(e.target.value)}
+                        placeholder="例如 192.168.3.90:8100"
+                        className="w-full px-3 py-2 text-xs font-mono border border-zinc-300 rounded-md focus:outline-none focus:border-zinc-950"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-zinc-700 mb-1">
+                        实时投屏端口（MJPEG）
+                      </label>
+                      <input
+                        value={iosMjpegPort}
+                        onChange={(e) => setIosMjpegPort(e.target.value)}
+                        placeholder="9100"
+                        className="w-full px-3 py-2 text-xs font-mono border border-zinc-300 rounded-md focus:outline-none focus:border-zinc-950"
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="w-full py-2.5 rounded-md bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 disabled:opacity-50 inline-flex items-center justify-center gap-2"
+                  >
+                    {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    {busy ? '正在探测 WDA 状态...' : '检测并连接 iOS 设备'}
+                  </button>
+                </form>
+              )}
+
               {errorMsg && (
                 <div className="px-3.5 py-2.5 rounded-md bg-zinc-100 border border-zinc-400 text-xs font-mono text-zinc-900">
                   {errorMsg}
@@ -627,7 +730,12 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
                   </div>
                   <div className="mt-2 grid grid-cols-2 gap-y-1.5 text-xs font-mono text-zinc-600">
                     <div>机型：{confirmedInfo.displayName}</div>
-                    <div>系统：Android {confirmedInfo.androidVersion || '-'}</div>
+                    <div>
+                      系统：
+                      {confirmedInfo.mode === 'ios-wda'
+                        ? confirmedInfo.androidVersion || 'iOS'
+                        : `Android ${confirmedInfo.androidVersion || '-'}`}
+                    </div>
                     <div>分辨率：{confirmedInfo.screenWidth}×{confirmedInfo.screenHeight}</div>
                     <div>密度：{confirmedInfo.density} dpi</div>
                     <div className="col-span-2 truncate">连接标识：{confirmedInfo.serial}</div>
@@ -643,7 +751,7 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
                   type="text"
                   value={customName}
                   onChange={(e) => setCustomName(e.target.value)}
-                  placeholder="例如：iQOO Z9 测试机"
+                  placeholder="例如：iPhone 15 Pro 测试机"
                   className="w-full px-3 py-2 text-sm border border-zinc-300 rounded-md focus:outline-none focus:border-zinc-950"
                 />
               </div>

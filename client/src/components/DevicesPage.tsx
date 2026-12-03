@@ -455,7 +455,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                         {selected ? '当前目标' : '设为目标'}
                       </button>
 
-                      {d.mode !== 'demo' && d.online && (
+                      {d.mode !== 'demo' && d.mode !== 'ios-wda' && d.online && (
                         <button
                           onClick={() => handleToggleKeepAlive(d)}
                           disabled={togglingKeepAliveId === d.id}

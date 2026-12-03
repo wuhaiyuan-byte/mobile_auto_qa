@@ -20,9 +20,10 @@ export interface DeviceItem {
   id: string;
   name: string;
   serial: string;
-  mode: 'usb' | 'wifi' | 'demo';
+  mode: 'usb' | 'wifi' | 'ios-wda' | 'demo';
   ip?: string;
   port?: number | null;
+  mjpegPort?: number | null;
   mdnsInstance?: string;
   note?: string;
   online: boolean;
@@ -40,9 +41,10 @@ export interface ConnectedDeviceInfo {
   screenWidth: number;
   screenHeight: number;
   density: number;
-  mode: 'usb' | 'wifi';
+  mode: 'usb' | 'wifi' | 'ios-wda';
   ip?: string;
   port?: number | null;
+  mjpegPort?: number | null;
   mdnsInstance?: string;
 }
 

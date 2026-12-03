@@ -60,6 +60,12 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
   sudo apt-get install -y ffmpeg >/dev/null 2>&1 || true
 fi
 
+# 确保隔离版 Midscene 已安装 @midscene/ios（支持 iOS WDA）
+if [ -d "${RUNTIME_DIR}/midscene" ] && [ ! -d "${RUNTIME_DIR}/midscene/node_modules/@midscene/ios" ]; then
+  echo "    正在为 Midscene 补充安装 @midscene/ios..."
+  (cd "${RUNTIME_DIR}/midscene" && PUPPETEER_SKIP_DOWNLOAD=true PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --no-audit --no-fund --registry="${NPM_REGISTRY}" @midscene/ios) || true
+fi
+
 # 4. 同步依赖并重新构建前端（始终校验依赖完整性，避免手动 git pull 后漏装新包）
 echo "[4/5] 同步依赖并构建前端..."
 npm install --no-audit --no-fund --registry="${NPM_REGISTRY}"

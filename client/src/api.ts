@@ -47,6 +47,12 @@ export const api = {
       }
     ),
 
+  connectIosWda: (payload: { host: string; wdaPort?: number; mjpegPort?: number; name?: string; save?: boolean }) =>
+    request<{ ok: boolean; message: string; device?: ConnectedDeviceInfo | null }>('/api/devices/connect-ios', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   pairWifi: (payload: { ip: string; port: number; pairingCode: string }) =>
     request<{
       ok: boolean;
