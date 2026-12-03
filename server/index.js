@@ -779,7 +779,12 @@ function saveConfirmedDeviceToStore(device) {
 
 app.post('/api/devices/connect-ios', async (req, res) => {
   const { host, wdaPort = 8100, mjpegPort = 9100, name, save = false } = req.body || {};
-  const cleanHost = String(host || '').trim();
+  const cleanHost = String(host || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/.*$/, '')
+    .split(':')[0]
+    .trim();
   const portNum = Number(wdaPort) || 8100;
   const mjpegNum = Number(mjpegPort) || 9100;
   if (!cleanHost) {

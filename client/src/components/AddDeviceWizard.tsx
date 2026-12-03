@@ -150,7 +150,11 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
   };
 
   const parseHostPort = (raw: string, fallbackPort = 0) => {
-    const cleaned = raw.trim().replace(/：/g, ':');
+    const cleaned = raw
+      .trim()
+      .replace(/：/g, ':')
+      .replace(/^https?:\/\//i, '')
+      .replace(/\/.*$/, '');
     const [ip, portStr] = cleaned.split(':');
     return {
       ip: (ip || '').trim(),
