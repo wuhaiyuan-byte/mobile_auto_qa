@@ -51,14 +51,10 @@ if [ ! -x "${RUNTIME_DIR}/platform-tools/adb" ]; then
   fi
 fi
 
-# 4. 安装增量依赖并重新构建前端
+# 4. 同步依赖并重新构建前端（始终校验依赖完整性，避免手动 git pull 后漏装新包）
 echo "[4/5] 同步依赖并构建前端..."
-if [ "${OLD_HEAD}" = "unknown" ] || ! git diff --quiet "${OLD_HEAD}" "${NEW_HEAD}" -- package.json package-lock.json 2>/dev/null; then
-  npm install --registry="${NPM_REGISTRY}"
-fi
-if [ "${OLD_HEAD}" = "unknown" ] || ! git diff --quiet "${OLD_HEAD}" "${NEW_HEAD}" -- client/package.json client/package-lock.json 2>/dev/null; then
-  npm --prefix client install --registry="${NPM_REGISTRY}"
-fi
+npm install --no-audit --no-fund --registry="${NPM_REGISTRY}"
+npm --prefix client install --no-audit --no-fund --registry="${NPM_REGISTRY}"
 npm run build
 
 # 5. 重启服务并做健康检查
