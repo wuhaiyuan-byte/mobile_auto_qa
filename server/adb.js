@@ -7,6 +7,7 @@ function resolveAdbBinary() {
   const candidates = [
     process.env.MIDSCENE_ADB_PATH,
     process.env.ADB_PATH,
+    path.join(__dirname, '..', '.runtime', 'platform-tools', 'adb'),
     path.join(os.homedir(), 'opencode', 'android-sdk', 'platform-tools', 'adb'),
     path.join(os.homedir(), 'Android', 'Sdk', 'platform-tools', 'adb'),
     path.join(os.homedir(), 'Library', 'Android', 'sdk', 'platform-tools', 'adb'),
