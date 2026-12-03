@@ -395,6 +395,41 @@ async function getDeviceInfo(serial) {
   };
 }
 
+async function setKeepAlive(serial, enabled) {
+  const s = String(serial);
+  if (enabled) {
+    const [wifiRes, idleRes] = await Promise.all([
+      runAdb(['-s', s, 'shell', 'settings', 'put', 'global', 'wifi_sleep_policy', '2'], { timeout: 6000 }),
+      runAdb(['-s', s, 'shell', 'dumpsys', 'deviceidle', 'disable'], { timeout: 6000 }),
+    ]);
+    const wifiOk = wifiRes.ok && !/SecurityException|Permission denial|error:/i.test(`${wifiRes.stdout} ${wifiRes.stderr}`);
+    const idleOk = idleRes.ok && !/SecurityException|Permission denial|error:/i.test(`${idleRes.stdout} ${idleRes.stderr}`);
+    const parts = [];
+    parts.push(wifiOk ? 'Wi-Fi 息屏不断连 ✓' : 'Wi-Fi 策略受限');
+    parts.push(idleOk ? 'Doze 打盹已关闭 ✓' : 'Doze 关闭受限');
+    parts.push('45s 无感心跳已开启 ✓');
+    return {
+      ok: true,
+      wifiOk,
+      idleOk,
+      message: `防休眠保活已开启（${parts.join(' · ')}）`,
+    };
+  } else {
+    const idleRes = await runAdb(['-s', s, 'shell', 'dumpsys', 'deviceidle', 'enable'], { timeout: 6000 });
+    return {
+      ok: true,
+      message: idleRes.ok
+        ? '已关闭防休眠保活，并恢复系统默认 Doze 省电策略'
+        : '已关闭防休眠保活（停止后台心跳）',
+    };
+  }
+}
+
+async function pingHeartbeat(serial) {
+  const res = await runAdb(['-s', String(serial), 'shell', 'true'], { timeout: 3000 });
+  return res.ok;
+}
+
 module.exports = {
   ADB_BIN,
   checkAdbInstalled,
@@ -409,5 +444,7 @@ module.exports = {
   runShellCommand,
   getScreenSize,
   getDeviceInfo,
+  setKeepAlive,
+  pingHeartbeat,
   generateDemoScreenSvg,
 };

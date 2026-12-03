@@ -28,6 +28,7 @@ export interface DeviceItem {
   online: boolean;
   state: string;
   isEphemeral?: boolean;
+  keepAlive?: boolean;
 }
 
 export interface ConnectedDeviceInfo {

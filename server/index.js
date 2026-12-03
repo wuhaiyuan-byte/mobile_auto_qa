@@ -482,10 +482,12 @@ app.get('/api/devices', async (_req, res) => {
 
   const saved = (store.savedDevices || []).map((d) => {
     const live = liveMap.get(d.serial) || liveByCanonical.get(d.mdnsInstance || getCanonicalKey(d.serial));
+    const devSettings = d.mode === 'demo' ? null : findReusableDeviceSettings(store, d.serial);
     return {
       ...d,
       online: d.mode === 'demo' ? true : live?.state === 'device',
       state: d.mode === 'demo' ? 'demo' : live?.state || 'offline',
+      keepAlive: Boolean(devSettings?.keepAlive),
     };
   });
 
@@ -1047,6 +1049,38 @@ app.post('/api/devices/:serial/detect-resolution', async (req, res) => {
   writeStore(store);
   res.json({ ok: detected.ok, settings: next });
 });
+
+app.post('/api/devices/:serial/keep-alive', async (req, res) => {
+  const serial = req.params.serial;
+  if (serial.startsWith('DEMO-')) {
+    return res.status(400).json({ ok: false, message: '演示设备无需防休眠保活' });
+  }
+  const enabled = Boolean(req.body?.enabled);
+  const current = await getOrInitDeviceSettings(serial);
+  const store = readStore();
+  if (!store.deviceSettings) store.deviceSettings = {};
+  store.deviceSettings[serial] = { ...current, keepAlive: enabled };
+  writeStore(store);
+
+  const result = await adb.setKeepAlive(serial, enabled);
+  res.json({ ok: result.ok, keepAlive: enabled, message: result.message });
+});
+
+// Background 45s zero-interference ADB heartbeat for devices with keepAlive enabled
+setInterval(async () => {
+  try {
+    const store = readStore();
+    const live = await adb.listLiveDevices();
+    if (!live.ok) return;
+    const onlineWifi = (live.devices || []).filter((d) => d.state === 'device' && d.mode === 'wifi');
+    for (const d of onlineWifi) {
+      const cfg = findReusableDeviceSettings(store, d.serial);
+      if (cfg?.keepAlive) {
+        adb.pingHeartbeat(d.serial).catch(() => {});
+      }
+    }
+  } catch {}
+}, 45000);
 
 function pngBufferToJpeg(pngBuffer, width) {
   return new Promise((resolve) => {

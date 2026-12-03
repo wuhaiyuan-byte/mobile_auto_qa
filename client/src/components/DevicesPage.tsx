@@ -24,6 +24,7 @@ import {
   QrCode,
   Pencil,
   X,
+  ShieldCheck,
 } from 'lucide-react';
 import { api } from '../api';
 import type { DeviceDisplaySettings, DeviceItem } from '../types';
@@ -58,6 +59,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState<string>('');
   const [reconnectingId, setReconnectingId] = useState<string | null>(null);
+  const [togglingKeepAliveId, setTogglingKeepAliveId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [screenNonce, setScreenNonce] = useState(Date.now());
   const [lastTapInfo, setLastTapInfo] = useState<string>('');
@@ -176,6 +178,21 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
     const res = await api.disconnectWifi(serial);
     setFeedback({ ok: res.ok, text: res.message });
     await onRefresh();
+  };
+
+  const handleToggleKeepAlive = async (d: DeviceItem) => {
+    setTogglingKeepAliveId(d.id);
+    setFeedback(null);
+    try {
+      const next = !d.keepAlive;
+      const res = await api.setDeviceKeepAlive(d.serial, next);
+      setFeedback({ ok: res.ok, text: `${d.name}：${res.message}` });
+      await onRefresh();
+    } catch (err: any) {
+      setFeedback({ ok: false, text: err.message });
+    } finally {
+      setTogglingKeepAliveId(null);
+    }
   };
 
   const handleDeleteSaved = async (id: string) => {
@@ -438,6 +455,25 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                         {selected ? '当前目标' : '设为目标'}
                       </button>
 
+                      {d.mode !== 'demo' && d.online && (
+                        <button
+                          onClick={() => handleToggleKeepAlive(d)}
+                          disabled={togglingKeepAliveId === d.id}
+                          title="开启后自动下发 wifi_sleep_policy=2 + 关闭 Doze 打盹 + 45s 无感心跳（不影响手机操控）"
+                          className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border text-xs font-medium transition-colors disabled:opacity-50 ${
+                            d.keepAlive
+                              ? 'border-zinc-950 bg-zinc-900 text-white hover:bg-zinc-800'
+                              : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-950 hover:text-zinc-950'
+                          }`}
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                          {togglingKeepAliveId === d.id
+                            ? '设置中...'
+                            : d.keepAlive
+                            ? '防休眠保活 · 开'
+                            : '防休眠保活'}
+                        </button>
+                      )}
                       {d.mode === 'usb' && d.online && (
                         <button
                           onClick={() => handleTcpip(d.serial)}

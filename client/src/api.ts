@@ -142,6 +142,15 @@ export const api = {
       { method: 'POST' }
     ),
 
+  setDeviceKeepAlive: (serial: string, enabled: boolean) =>
+    request<{ ok: boolean; keepAlive: boolean; message: string }>(
+      `/api/devices/${encodeURIComponent(serial)}/keep-alive`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ enabled }),
+      }
+    ),
+
   getModelConfig: () => request<ModelConfig>('/api/config/models'),
 
   saveModelConfig: (config: ModelConfig) =>
