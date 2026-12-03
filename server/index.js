@@ -8,7 +8,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const yaml = require('js-yaml');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
@@ -255,6 +255,30 @@ app.all('/api/llm-proxy/:encodedBase/*', (req, res) => {
   upReq.end();
 });
 
+// Resolve app version & current Git commit once at startup for UI version parity badge
+const APP_BUILD_INFO = (() => {
+  let appVersion = '1.0.0';
+  let gitCommit = '';
+  let gitDate = '';
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+    if (pkg.version) appVersion = String(pkg.version);
+  } catch {}
+  try {
+    gitCommit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: path.join(__dirname, '..'),
+      encoding: 'utf8',
+      timeout: 2000,
+    }).trim();
+    gitDate = execFileSync('git', ['log', '-1', '--format=%cs'], {
+      cwd: path.join(__dirname, '..'),
+      encoding: 'utf8',
+      timeout: 2000,
+    }).trim();
+  } catch {}
+  return { appVersion, gitCommit, gitDate };
+})();
+
 // ==================== SYSTEM ====================
 app.get('/api/system/status', async (_req, res) => {
   const adbInfo = await adb.checkAdbInstalled();
@@ -263,6 +287,9 @@ app.get('/api/system/status', async (_req, res) => {
     arch: os.arch(),
     hostname: os.hostname(),
     nodeVersion: process.version,
+    appVersion: APP_BUILD_INFO.appVersion,
+    gitCommit: APP_BUILD_INFO.gitCommit,
+    gitDate: APP_BUILD_INFO.gitDate,
     adb: adbInfo,
     serverTime: new Date().toISOString(),
   });

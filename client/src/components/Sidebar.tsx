@@ -51,15 +51,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {/* Brand Header */}
         <div className="px-5 py-5 border-b border-zinc-200">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-md bg-zinc-950 text-white flex items-center justify-center font-mono text-xs font-bold tracking-tight">
+            <div className="w-8 h-8 rounded-md bg-zinc-950 text-white flex items-center justify-center font-mono text-xs font-bold tracking-tight shrink-0">
               QA
             </div>
-            <div>
-              <div className="text-sm font-semibold tracking-tight text-zinc-950 leading-none">
-                AutoQA Studio
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="text-sm font-semibold tracking-tight text-zinc-950 leading-none truncate">
+                  AutoQA Studio
+                </div>
+                {systemStatus?.appVersion && (
+                  <span
+                    title={`版本 v${systemStatus.appVersion}${systemStatus.gitCommit ? ` (${systemStatus.gitCommit})` : ''}${systemStatus.gitDate ? ` · ${systemStatus.gitDate}` : ''}`}
+                    className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-100 border border-zinc-200 text-zinc-600 shrink-0 leading-none"
+                  >
+                    v{systemStatus.appVersion}
+                  </span>
+                )}
               </div>
-              <div className="text-[11px] font-mono text-zinc-500 mt-1">
-                MINIAPP VISUAL RUNNER
+              <div className="text-[11px] font-mono text-zinc-500 mt-1 truncate">
+                {systemStatus?.gitCommit ? `BUILD ${systemStatus.gitCommit}` : 'MINIAPP VISUAL RUNNER'}
               </div>
             </div>
           </div>

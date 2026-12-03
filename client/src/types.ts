@@ -5,6 +5,9 @@ export interface SystemStatus {
   arch: string;
   hostname: string;
   nodeVersion: string;
+  appVersion?: string;
+  gitCommit?: string;
+  gitDate?: string;
   adb: {
     installed: boolean;
     version: string | null;
