@@ -175,10 +175,16 @@ export const api = {
   deleteSuite: (id: string) =>
     request<{ ok: boolean }>(`/api/suites/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  getSuiteYaml: (id: string, deviceSerial: string) =>
+  importSuiteYaml: (payload: { yamlText: string; project?: string; miniAppName?: string }) =>
+    request<{ ok: boolean; suites: TestSuite[]; count: number }>('/api/suites/import-yaml', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getSuiteYaml: (id: string, options?: { includeDevice?: boolean; deviceSerial?: string }) =>
     request<{ yaml: string }>(`/api/suites/${encodeURIComponent(id)}/yaml`, {
       method: 'POST',
-      body: JSON.stringify({ deviceSerial }),
+      body: JSON.stringify(options || { includeDevice: false }),
     }),
 
   startRun: (payload: {

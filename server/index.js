@@ -163,7 +163,8 @@ function buildEnvObject(modelConfig) {
 const DEFAULT_AI_ACTION_CONTEXT =
   '测试微信小程序过程中，如果出现广告弹窗、新人礼包、领券遮罩、隐私协议、定位或通知授权弹窗，请先点击关闭（× / 暂不 / 取消 / 以后再说 / 允许）处理弹窗，再继续执行原定步骤。';
 
-function buildMidsceneYaml(suite, deviceSerial, modelConfig) {
+function buildMidsceneYaml(suite, deviceSerial, modelConfig, options = {}) {
+  const includeDevice = options.includeDevice !== false;
   const opts = modelConfig?.options || {};
   const enableCache = !!opts.enableCache;
   const deepThink = opts.deepThink !== false;
@@ -190,9 +191,13 @@ function buildMidsceneYaml(suite, deviceSerial, modelConfig) {
   };
 
   const doc = {
-    android: {
-      deviceId: deviceSerial || 'YOUR_DEVICE_ID',
-    },
+    ...(includeDevice
+      ? {
+          android: {
+            deviceId: deviceSerial || 'YOUR_DEVICE_ID',
+          },
+        }
+      : {}),
     agent: agentBlock,
     tasks: [
       {
@@ -203,6 +208,71 @@ function buildMidsceneYaml(suite, deviceSerial, modelConfig) {
   };
 
   return yaml.dump(doc, { lineWidth: 120, noRefs: true, forceQuotes: true, quotingType: '"' });
+}
+
+function parseStandardMidsceneYaml(yamlText, defaults = {}) {
+  const doc = yaml.load(String(yamlText || ''));
+  if (!doc || typeof doc !== 'object') {
+    throw new Error('YAML 内容为空或格式无效');
+  }
+  const tasks = Array.isArray(doc.tasks) ? doc.tasks : [];
+  if (tasks.length === 0) {
+    throw new Error('YAML 中缺少 tasks 列表，请确保包含标准 Midscene tasks[].flow 结构');
+  }
+
+  const aiActionContext =
+    doc.agent && typeof doc.agent.aiActionContext === 'string'
+      ? doc.agent.aiActionContext
+      : undefined;
+
+  const project = String(defaults.project || doc.project || '默认项目').trim() || '默认项目';
+  const miniAppName = String(defaults.miniAppName || doc.miniAppName || '目标小程序').trim() || '目标小程序';
+
+  const parsedSuites = tasks.map((task, tIdx) => {
+    const rawFlow = Array.isArray(task?.flow) ? task.flow : [];
+    const steps = [];
+    rawFlow.forEach((item, sIdx) => {
+      if (!item || typeof item !== 'object') return;
+      const id = `st-${Date.now()}-${tIdx}-${sIdx}`;
+      if (typeof item.runAdbShell === 'string') {
+        steps.push({ id, type: 'runAdbShell', content: item.runAdbShell, note: '' });
+      } else if (item.sleep !== undefined) {
+        steps.push({ id, type: 'sleep', content: String(item.sleep), note: '' });
+      } else if (typeof item.aiWaitFor === 'string') {
+        steps.push({ id, type: 'aiWaitFor', content: item.aiWaitFor, note: '' });
+      } else if (typeof item.aiAssert === 'string') {
+        steps.push({ id, type: 'aiAssert', content: item.aiAssert, note: '' });
+      } else if (typeof item.aiQuery === 'string') {
+        steps.push({ id, type: 'aiQuery', content: item.aiQuery, note: '' });
+      } else if (typeof item.ai === 'string' || typeof item.aiAction === 'string') {
+        steps.push({ id, type: 'ai', content: String(item.ai || item.aiAction), note: '' });
+      } else if (typeof item.aiTap === 'string') {
+        steps.push({ id, type: 'ai', content: `点击「${item.aiTap}」`, note: '' });
+      } else if (typeof item.aiInput === 'string') {
+        const locate = item.locate ? `在「${item.locate}」中输入：` : '输入：';
+        steps.push({ id, type: 'ai', content: `${locate}${item.aiInput}`, note: '' });
+      } else if (typeof item.aiScroll === 'string' || (item.aiScroll && typeof item.aiScroll === 'object')) {
+        const desc = typeof item.aiScroll === 'string' ? item.aiScroll : JSON.stringify(item.aiScroll);
+        steps.push({ id, type: 'ai', content: `滚动页面：${desc}`, note: '' });
+      }
+    });
+
+    return {
+      id: `suite-${Date.now()}-${tIdx}-${Math.random().toString(36).slice(2, 5)}`,
+      project,
+      name: String(task?.name || `导入用例 ${tIdx + 1}`).trim(),
+      miniAppName,
+      description: '通过标准 Midscene YAML 导入（与设备解耦）',
+      ...(aiActionContext !== undefined ? { aiActionContext } : {}),
+      updatedAt: new Date().toISOString(),
+      steps:
+        steps.length > 0
+          ? steps
+          : [{ id: `st-${Date.now()}-0`, type: 'ai', content: '打开微信并进入目标小程序首页', note: '' }],
+    };
+  });
+
+  return parsedSuites;
 }
 
 // ==================== IPv4 LLM PROXY FOR MIDSCENE ====================
@@ -1354,7 +1424,11 @@ app.post('/api/config/models/test', async (req, res) => {
 // ==================== SUITES ====================
 app.get('/api/suites', (_req, res) => {
   const store = readStore();
-  res.json(store.suites || []);
+  const list = (store.suites || []).map((s) => ({
+    ...s,
+    project: s.project || '默认项目',
+  }));
+  res.json(list);
 });
 
 app.post('/api/suites', (req, res) => {
@@ -1362,9 +1436,11 @@ app.post('/api/suites', (req, res) => {
   const payload = req.body || {};
   const newSuite = {
     id: `suite-${Date.now()}`,
+    project: String(payload.project || '默认项目').trim() || '默认项目',
     name: payload.name || '未命名测试套件',
     miniAppName: payload.miniAppName || '目标小程序',
     description: payload.description || '',
+    ...(typeof payload.aiActionContext === 'string' ? { aiActionContext: payload.aiActionContext } : {}),
     updatedAt: new Date().toISOString(),
     steps: Array.isArray(payload.steps) ? payload.steps : [],
   };
@@ -1373,13 +1449,34 @@ app.post('/api/suites', (req, res) => {
   res.json(newSuite);
 });
 
+app.post('/api/suites/import-yaml', (req, res) => {
+  const { yamlText, project, miniAppName } = req.body || {};
+  if (!yamlText || !String(yamlText).trim()) {
+    return res.status(400).json({ ok: false, error: 'YAML 内容不能为空' });
+  }
+  try {
+    const imported = parseStandardMidsceneYaml(yamlText, { project, miniAppName });
+    const store = readStore();
+    store.suites = [...imported, ...(store.suites || [])];
+    writeStore(store);
+    res.json({ ok: true, suites: imported, count: imported.length });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message || 'YAML 解析失败' });
+  }
+});
+
 app.put('/api/suites/:id', (req, res) => {
   const store = readStore();
   const idx = store.suites.findIndex((s) => s.id === req.params.id);
   if (idx === -1) return res.status(404).json({ error: 'Suite not found' });
+  const nextProject =
+    req.body?.project !== undefined
+      ? String(req.body.project || '默认项目').trim() || '默认项目'
+      : store.suites[idx].project || '默认项目';
   store.suites[idx] = {
     ...store.suites[idx],
     ...req.body,
+    project: nextProject,
     id: req.params.id,
     updatedAt: new Date().toISOString(),
   };
@@ -1398,8 +1495,10 @@ app.post('/api/suites/:id/yaml', (req, res) => {
   const store = readStore();
   const suite = store.suites.find((s) => s.id === req.params.id);
   if (!suite) return res.status(404).json({ error: 'Suite not found' });
+  // Preview & export YAML is strictly device-agnostic (deviceId is injected only at execution time)
+  const includeDevice = Boolean(req.body?.includeDevice);
   const deviceSerial = req.body?.deviceSerial || 'YOUR_DEVICE_ID';
-  const yamlText = buildMidsceneYaml(suite, deviceSerial, store.modelConfig);
+  const yamlText = buildMidsceneYaml(suite, deviceSerial, store.modelConfig, { includeDevice });
   res.json({ yaml: yamlText });
 });
 

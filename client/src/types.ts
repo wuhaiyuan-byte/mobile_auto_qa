@@ -89,6 +89,7 @@ export interface TestStep {
 
 export interface TestSuite {
   id: string;
+  project?: string;
   name: string;
   miniAppName: string;
   description: string;
