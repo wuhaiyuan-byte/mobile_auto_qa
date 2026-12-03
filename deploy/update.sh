@@ -27,7 +27,7 @@ if [ -x "${RUNTIME_DIR}/node22/bin/node" ]; then
 fi
 echo "[2/5] 当前 Node: $(node -v) | npm: $(npm -v)"
 
-# 3. 自动升级 scrcpy-server 到 v3.1 & 确保新版 ADB 支持无线配对/mDNS
+# 3. 校验并对齐隔离运行时依赖（scrcpy-server v3.1 + Google 官方 platform-tools + ffmpeg）
 mkdir -p "${RUNTIME_DIR}"
 if [ ! -f "${RUNTIME_DIR}/scrcpy-server-v${SCRCPY_VER}" ]; then
   echo "[3/5] 升级下载 scrcpy-server-v${SCRCPY_VER}..."
@@ -37,18 +37,27 @@ else
   echo "[3/5] scrcpy-server-v${SCRCPY_VER} 已就绪。"
 fi
 
-# 检查系统 adb 是否支持 mdns（Ubuntu apt 自带 adb 版本过旧，不支持扫码配对/mDNS）
+# 强制安装 Google 官方版 platform-tools 到 .runtime（避免 Ubuntu/Debian apt 版 adb 裁掉 OpenScreen mDNS）
 if [ ! -x "${RUNTIME_DIR}/platform-tools/adb" ]; then
-  if ! adb mdns check >/dev/null 2>&1; then
-    echo "    检测到系统 adb 版本较旧（不支持 mDNS 扫码配对），正在下载新版 platform-tools..."
-    if command -v unzip >/dev/null 2>&1 || sudo apt-get install -y unzip >/dev/null 2>&1; then
-      curl -4 -fSL --max-time 90 "https://dl.google.com/android/repository/platform-tools-latest-linux.zip" -o "${RUNTIME_DIR}/platform-tools.zip" && \
-      unzip -qo "${RUNTIME_DIR}/platform-tools.zip" -d "${RUNTIME_DIR}" && \
-      rm -f "${RUNTIME_DIR}/platform-tools.zip" && \
-      echo "    新版 ADB 已安装: $(${RUNTIME_DIR}/platform-tools/adb version | head -n 1)" || \
-      echo "⚠️ 下载新版 platform-tools 失败，将继续使用系统 adb（建议改用 6 位配对码或 Wi-Fi 直连）"
-    fi
+  echo "    正在安装 Google 官方版 platform-tools (含 OpenScreen mDNS 扫码配对)..."
+  if ! command -v unzip >/dev/null 2>&1; then
+    sudo apt-get install -y unzip >/dev/null 2>&1 || true
   fi
+  curl -4 -fSL --max-time 90 "https://dl.google.com/android/repository/platform-tools-latest-linux.zip" -o "${RUNTIME_DIR}/platform-tools.zip" && \
+  unzip -qo "${RUNTIME_DIR}/platform-tools.zip" -d "${RUNTIME_DIR}" && \
+  rm -f "${RUNTIME_DIR}/platform-tools.zip"
+fi
+
+if [ -x "${RUNTIME_DIR}/platform-tools/adb" ]; then
+  # 停掉可能残留的旧版系统 adb daemon，确保切到官方版 daemon
+  adb kill-server >/dev/null 2>&1 || true
+  MDNS_INFO="$("${RUNTIME_DIR}/platform-tools/adb" mdns check 2>&1 || true)"
+  echo "    官方 ADB: $("${RUNTIME_DIR}/platform-tools/adb" version | head -n 1) | mDNS: ${MDNS_INFO:-unavailable}"
+fi
+
+if ! command -v ffmpeg >/dev/null 2>&1; then
+  echo "⚠️ 未检测到 ffmpeg，尝试自动安装..."
+  sudo apt-get install -y ffmpeg >/dev/null 2>&1 || true
 fi
 
 # 4. 同步依赖并重新构建前端（始终校验依赖完整性，避免手动 git pull 后漏装新包）
