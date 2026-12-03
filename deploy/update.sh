@@ -68,7 +68,7 @@ npm run build
 
 # 5. 重启服务并做健康检查
 echo "[5/5] 重启服务并检查状态..."
-if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files | grep -q '^autoqa\.service'; then
+if command -v systemctl >/dev/null 2>&1 && [ -f /etc/systemd/system/autoqa.service ]; then
   sudo systemctl restart autoqa
   sleep 2
   if curl -fsS http://127.0.0.1:3080/api/system/status >/dev/null 2>&1; then
