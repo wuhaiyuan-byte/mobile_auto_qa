@@ -211,16 +211,16 @@ async def probe_device():
         kwargs['udid'] = udid
     lockdown = await create_using_mobdev2(**kwargs)
     try:
-        async def get(key):
-            v = lockdown.get_value(key)
-            if asyncio.iscoroutine(v):
-                v = await v
-            return v
+        # all_values 才是真正的值字典。
+        # lockdown.get_value(key) 返回的是包装对象（dict），不是字符串 —— 直接用会渲染成 [object Object]。
+        values = getattr(lockdown, 'all_values', None)
+        if not isinstance(values, dict):
+            values = {}
         info = {
-            'name': await get('DeviceName'),
-            'iosVersion': await get('ProductVersion'),
-            'udid': await get('UniqueDeviceID'),
-            'model': await get('ProductType'),
+            'name': values.get('DeviceName'),
+            'iosVersion': values.get('ProductVersion'),
+            'udid': values.get('UniqueDeviceID'),
+            'model': values.get('ProductType'),
         }
         out['matchedRecord'] = True
         return info
