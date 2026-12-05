@@ -18,7 +18,7 @@
  *   start()  →  拉起 wifi.sh（常驻） → 解析出 WDA 地址 → ready
  *   stop()   →  结束进程，隧道随之拆除
  */
-const { spawn, execFile } = require('child_process');
+const { spawn, execFile, execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -213,6 +213,10 @@ class WirelessConnection extends EventEmitter {
         PYTHONUNBUFFERED: '1',
         WDA_DEVICE_HOST: this.host,
         WDA_XCTRUNNER: this.bundle,
+        // 每条隧道一份独立的日志 —— wifi.sh 默认写死 /tmp/tun-wifi.log，
+        // 两台设备同时建隧道时会互相覆盖，双方都读到对方的地址，
+        // 结果是一台通一台不通（画面随机黑屏）。
+        WDA_TUN_LOG: `/tmp/autoqa-tun-${this.id}.log`,
         // 覆盖脚本里写死的解释器路径（换机器/换 venv 时也能用）
         ...(python ? { WDA_PYTHON: python } : {}),
         ...(pmdBin ? { WDA_PMD: pmdBin } : {}),
@@ -363,21 +367,46 @@ class WirelessConnection extends EventEmitter {
   async _cleanup() {
     const child = this._child;
     this._child = null;
-    if (!child || child.killed) return;
-    // 杀整个进程组（detached: true 时子进程自成一组）——
-    // 这样 wifi.sh 和它拉起的 tun-wifi.py 一起收掉，不留孤儿。
-    const killGroup = (signal) => {
-      try {
-        process.kill(-child.pid, signal);
-      } catch {
+    if (!child) return;
+
+    // ⚠ 必须按**进程树**杀，不能只杀进程组。
+    // wifi.sh 内部还有一层 `sudo -E python tun-wifi.py`，而 sudo 会给自己的子命令
+    // 开新的进程组 —— 所以 `process.kill(-pgid)` 只杀得到外层 sudo/bash，
+    // 内层的 tun-wifi.py 会活下来变成**孤儿隧道**：
+    //   - 它继续占着设备的 CoreDeviceProxy
+    //   - 和平台新建的隧道互相踩（同设备两条隧道，第二条必然不通）
+    // 这正是「iPad 时好时坏 / iPhone 连不上」的根因。
+    const pids = await collectProcessTree(child.pid);
+    const killAll = (signal) => {
+      // 先杀子孙、再杀自己（子孙在前，避免它被父进程带走后失控）
+      for (const pid of [...pids].reverse()) {
         try {
-          child.kill(signal);
+          process.kill(pid, signal);
         } catch {}
       }
+      try {
+        child.kill(signal);
+      } catch {}
     };
-    killGroup('SIGTERM');
+
+    killAll('SIGTERM');
     await new Promise((resolve) => setTimeout(resolve, 800));
-    killGroup('SIGKILL');
+    killAll('SIGKILL');
+
+    // 兜底：按「隧道脚本 + 目标 IP」精确清掉可能残留的进程
+    // （正则加了 $ 结尾，避免 192.168.3.4 误伤 192.168.3.40）
+    try {
+      const escaped = String(this.host).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      execFile('pkill', ['-f', `tun-wifi\\.py ${escaped}$`], { timeout: 5000 });
+    } catch {
+      /* 没有残留就算了 */
+    }
+    // 顺手删掉这条隧道的日志文件
+    try {
+      fs.unlinkSync(`/tmp/autoqa-tun-${this.id}.log`);
+    } catch {
+      /* 可能还没生成 */
+    }
   }
 
   async stop() {
@@ -396,11 +425,64 @@ function getConnection(id) {
 }
 
 function listConnections() {
-  // 顺带清掉已经死掉的连接 —— 隧道进程没了的连接留着只会让人以为还有几条隧道
+  // 顺带清掉已经死掉的连接 —— 隧道进程没了的连接留着只会让人以为还有几条隧道。
+  // ⚠ 必须先真正停掉它（连同进程），不能只把表项删了 ——
+  //    只删表项会留下还在跑的孤儿隧道，占着设备还让列表显示不出来。
   for (const [id, c] of connections) {
-    if (c.state === 'error' || c.state === 'stopped') connections.delete(id);
+    if (c.state === 'error' || c.state === 'stopped') {
+      connections.delete(id);
+      c.stop().catch(() => {});
+    }
   }
   return Array.from(connections.values()).map((c) => c.info());
+}
+
+/**
+ * 收集一个进程及其所有子孙的 PID。
+ *
+ * 为什么不能只靠进程组：wifi.sh 内部还有一层 sudo，而 sudo 会给自己的子命令
+ * 开新的进程组 —— 组杀漏掉孙进程，tun-wifi.py 会活下来变成孤儿隧道。
+ */
+function collectProcessTree(rootPid) {
+  return new Promise((resolve) => {
+    if (!rootPid) {
+      resolve([]);
+      return;
+    }
+    let out = '';
+    try {
+      out = execFileSync('ps', ['-eo', 'pid=,ppid='], {
+        encoding: 'utf8',
+        timeout: 5000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    } catch {
+      resolve([rootPid]);
+      return;
+    }
+
+    // pid -> 子 pid 列表
+    const children = new Map();
+    for (const line of out.split('\n')) {
+      const m = line.trim().match(/^(\d+)\s+(\d+)$/);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      const ppid = Number(m[2]);
+      if (!children.has(ppid)) children.set(ppid, []);
+      children.get(ppid).push(pid);
+    }
+
+    const result = [];
+    const seen = new Set();
+    const walk = (pid) => {
+      if (seen.has(pid)) return;
+      seen.add(pid);
+      result.push(pid);
+      for (const kid of children.get(pid) || []) walk(kid);
+    };
+    walk(rootPid);
+    resolve(result);
+  });
 }
 
 /**
@@ -490,8 +572,32 @@ async function cleanupOrphanTunnels() {
 const reconnectBackoffMs = 90000;
 const lastAttemptAt = new Map(); // udid -> { at, failed }
 
+// 同一台设备的建隧道动作必须串行 ——
+// 守护器和手动连接可能同时触发，各自建一条隧道就会互相踩。
+const udidLocks = new Map();
+
+async function withUdidLock(udid, fn) {
+  const prev = udidLocks.get(udid) || Promise.resolve();
+  let release;
+  const next = new Promise((r) => {
+    release = r;
+  });
+  udidLocks.set(udid, prev.then(() => next));
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (udidLocks.get(udid) === next) udidLocks.delete(udid);
+  }
+}
+
 async function ensureConnection({ udid, host, bundle }) {
   if (!udid || !host) return { ok: false, reason: 'missing-info' };
+  return withUdidLock(udid, () => ensureConnectionLocked({ udid, host, bundle }));
+}
+
+async function ensureConnectionLocked({ udid, host, bundle }) {
 
   const existing = findByUdid(udid);
   if (existing) {
@@ -536,22 +642,22 @@ async function ensureConnection({ udid, host, bundle }) {
 
 /** 拆掉某台设备的旧连接（重建隧道前调用） */
 async function stopByUdid(udid, options = {}) {
-  const existing = findByUdid(udid);
-  if (existing) {
-    connections.delete(existing.id);
-    await existing.stop().catch(() => {});
-    // 用户主动取消 → 抑制一段时间的自动重连，
-    // 否则守护器会立刻把它拉起来，等于「取消」没生效
-    if (options.manual) {
-      suppressedUntil.set(udid, Date.now() + MANUAL_SUPPRESS_MS);
-    }
-    return existing;
-  }
-  // 已经死掉的连接也顺手清掉，免得留在表里
+  // ⚠ 要把**这台设备的所有**连接都停掉 —— 只停最新的一条的话，
+  // 其余的连接只会被从表里删掉，隧道进程却还活着 → 孤儿隧道 → 互相踩。
+  const targets = [];
   for (const [id, c] of connections) {
-    if (c.udid === udid) connections.delete(id);
+    if (c.udid === udid) targets.push(c);
   }
-  return null;
+  for (const c of targets) {
+    connections.delete(c.id);
+    await c.stop().catch(() => {});
+  }
+  // 用户主动取消 → 抑制一段时间的自动重连，
+  // 否则守护器会立刻把它拉起来，等于「取消」没生效
+  if (options.manual && targets.length) {
+    suppressedUntil.set(udid, Date.now() + MANUAL_SUPPRESS_MS);
+  }
+  return targets[0] || null;
 }
 
 /** 手动取消后，多久之内不自动重连 */

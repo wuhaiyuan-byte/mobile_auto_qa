@@ -80,6 +80,20 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   const [sizeMode, setSizeMode] = useState<'ppx' | 'fit'>('fit');
   const [settingsReadySerial, setSettingsReadySerial] = useState<string | null>(null);
   const [tempMjpegFallback, setTempMjpegFallback] = useState(false);
+  // iPhone 无线隧道会话（隧道地址会随重建变化，用于触发设备列表刷新）
+  const [wirelessConnections, setWirelessConnections] = useState<
+    {
+      id: string;
+      host: string;
+      udid: string | null;
+      state: string;
+      wdaHost: string | null;
+      wdaPort: number;
+      progress: string[];
+      error: string | null;
+    }[]
+  >([]);
+  const lastTunnelKeyRef = useRef<string>('');
 
   const dragStartRef = useRef<{ x: number; y: number; clientX: number; clientY: number } | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -110,6 +124,35 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
       cancelled = true;
     };
   }, [activeDevice?.serial]);
+
+  // 无线连接会话：进入页面时拉一次，之后每 5s 刷新（建隧道期间状态会变）
+  useEffect(() => {
+    loadWirelessConnections();
+    const timer = setInterval(loadWirelessConnections, 5000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const loadWirelessConnections = async () => {
+    try {
+      const res = await api.iosWirelessConnections();
+      const list = res.connections || [];
+      setWirelessConnections(list);
+      // 隧道是自动重建的 —— 地址会变。前端如果还拿着旧 serial，
+      // 预览就会一直连到死地址（黑屏）。所以隧道状态一变就刷新设备列表，
+      // App 会按 UDID 把当前设备重新匹配到新的地址上。
+      const key = list
+        .map((c) => `${c.udid || ''}:${c.state}:${c.wdaHost || ''}`)
+        .sort()
+        .join('|');
+      if (key !== lastTunnelKeyRef.current) {
+        lastTunnelKeyRef.current = key;
+        await onRefresh();
+        setScreenNonce(Date.now());
+      }
+    } catch {
+      /* 拉不到就当没有 */
+    }
+  };
 
   const handleReconnectDevice = async (d: DeviceItem) => {
     setReconnectingId(d.id);

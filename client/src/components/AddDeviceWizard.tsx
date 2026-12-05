@@ -242,18 +242,11 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
               productType: regDevice?.productType || undefined,
             });
             if (!info?.device) throw new Error('未读取到设备信息');
+            // 走确认页：让用户看清设备名/机型再入库 —— 之前直接自动入库，
+            // 用户想确认都没机会（也容易把设备加错）。
             setConfirmedInfo(info.device);
             setCustomName(info.device.displayName);
-            const added = await api.confirmAddDevice({
-              ...info.device,
-              name: info.device.displayName,
-            });
-            if (added?.device) {
-              onDeviceAdded(added.device);
-              onClose();
-            } else {
-              setStep(3);
-            }
+            setStep(3);
           } catch {
             setConnPhase('failed');
             setErrorMsg('隧道已建立，但读取设备信息失败');

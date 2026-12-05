@@ -515,7 +515,8 @@ app.get('/api/devices', async (_req, res) => {
     (store.savedDevices || []).map(async (d) => {
       if (d.mode === 'ios-wda' || iosWda.isIosSerial(d.serial)) {
         // 隧道地址每次重建都会变 —— 优先用**当前活跃连接**的地址，
-        // 记录里的可能已经指向一条死掉的隧道了
+        // 记录里的可能已经指向一条死掉的隧道了。
+        // 前端拿到的 serial 必须是当前可用的，否则预览会连到旧地址上（黑屏）。
         const active = d.udid ? iosWireless.findByUdid(d.udid) : null;
         const { host, wdaPort } = active
           ? { host: active.wdaHost, wdaPort: active.wdaPort }
@@ -530,6 +531,11 @@ app.get('/api/devices', async (_req, res) => {
         return {
           ...d,
           mode: 'ios-wda',
+          // 有活跃连接时，serial 用它的实时地址（前端据此请求截图/投屏）
+          serial: active?.wdaHost
+            ? iosWda.makeIosSerial(active.wdaHost, active.wdaPort)
+            : d.serial,
+          ip: active?.wdaHost || d.ip,
           // 老记录没存机型信息时，至少把 iPhone/iPad 的品类补上，
           // 别让 iPad 显示成 iPhone
           model: d.model || (d.modelCode ? iosModel.resolveIosModel(d.modelCode).name : d.model),
@@ -937,14 +943,14 @@ function saveConfirmedDeviceToStore(device) {
 }
 
 /**
- * 清理失效的 iOS 设备记录。
+ * 清理重复的 iOS 设备记录（**保守策略**）。
  *
- * iOS 设备的记录里存的是「隧道地址」（ios://[fdXX::1]:8100），
- * 而这个地址每次建隧道都会变 —— 所以旧记录一旦隧道断了就永远连不上，
- * 留在列表里就是一堆「幽灵 iPhone」（这正是用户看到的冲突）。
+ * ⚠ 之前这个函数用「WDA 地址连不上」来判断记录失效并删除 —— 这是错的：
+ *   iOS 记录里存的是**隧道地址**，每次重建隧道都会变；重建期间地址暂时不可达，
+ *   于是用户的设备记录被误删、设备从列表里消失（只看到 vivo 那台 Android）。
  *
- * 这里在保存新 iOS 设备时顺手清一遍：把连不上的旧 iOS 记录删掉，
- * 连得上的保留（说明隧道还活着，是有用的）。
+ * 现在只删一种确定无用的：**同一台设备（UDID 相同）的重复记录** ——
+ * 保留最新那条，其余是历史残留。除此之外一律不动。
  */
 async function pruneStaleIosDevices(keepSerial) {
   const store = readStore();
@@ -953,12 +959,21 @@ async function pruneStaleIosDevices(keepSerial) {
   );
   if (!iosDevices.length) return { removed: [] };
 
-  const removed = [];
+  // 按 UDID 分组：同一台设备有多条记录时，保留最新的那条（createdAt 最大的）
+  const byUdid = new Map();
   for (const d of iosDevices) {
-    const { host, wdaPort } = iosWda.parseIosSerial(d.serial);
-    const st = await iosWda.checkWdaStatus(d.ip || host, d.port || wdaPort, 1200);
-    if (!st.online) {
-      removed.push({ id: d.id, name: d.name, serial: d.serial });
+    if (!d.udid) continue; // 没有 udid 的老记录无法判断身份，不动它
+    const list = byUdid.get(d.udid) || [];
+    list.push(d);
+    byUdid.set(d.udid, list);
+  }
+
+  const removed = [];
+  for (const list of byUdid.values()) {
+    if (list.length < 2) continue;
+    list.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    for (const stale of list.slice(1)) {
+      removed.push({ id: stale.id, name: stale.name, serial: stale.serial });
     }
   }
   if (!removed.length) return { removed };
@@ -3245,6 +3260,12 @@ async function executeLiveMidsceneRun(run, suite, modelConfig) {
   try {
     const store = readStore();
     const record = findReusableDeviceSettings(store, run.deviceSerial) || {};
+    // iOS 设备不能走 ADB 那套（唤醒/清 scrcpy server 都要 adb shell）——
+    // 之前会拿 ios:// 的序列号去调 adb，刷出一堆
+    // 「adb: unknown host service '//[fdXX::1]:8100:features'」的报错。
+    if (iosWda.isIosSerial(run.deviceSerial)) {
+      run.logs.push(`[${nowTime()}] iOS 设备：跳过 ADB 预检（保持设备解锁即可）`);
+    } else {
     const online = await adb.isDeviceOnline(run.deviceSerial);
     if (!online) {
       run.logs.push(`[${nowTime()}] 设备不在线，尝试自动重连...`);
@@ -3258,6 +3279,7 @@ async function executeLiveMidsceneRun(run, suite, modelConfig) {
     const prep = await adb.prepareDeviceForRun(run.deviceSerial);
     devicePrep.previousTimeout = prep.previousTimeout;
     run.logs.push(`[${nowTime()}] ${prep.message}`);
+    }
   } catch (error) {
     run.logs.push(`[${nowTime()}] 设备准备异常（继续执行）: ${error.message}`);
   }
