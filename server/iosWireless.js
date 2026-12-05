@@ -216,6 +216,20 @@ class WirelessConnection extends EventEmitter {
     });
     this._child = child;
 
+    // 隧道进程随时可能死（设备息屏、锁屏、网络抖动、被系统回收）。
+    // 不盯着的话，这个连接会一直假装「已就绪」，而地址早就连不上了 ——
+    // 设备列表会显示在线、点进去却是黑屏。
+    child.on('exit', (code, signal) => {
+      if (this._stopped) return;
+      this._child = null;
+      const reason =
+        signal === 'SIGKILL' || signal === 'SIGTERM'
+          ? '隧道进程被结束'
+          : `隧道进程退出（code ${code}）`;
+      this._setState('error', `${reason} —— 请重建无线隧道`);
+      this.emit('died', reason);
+    });
+
     const address = await new Promise((resolve, reject) => {
       let buffer = '';
       const timer = setTimeout(() => reject(new Error('隧道建立超时（90s）')), 90000);
@@ -347,6 +361,10 @@ function getConnection(id) {
 }
 
 function listConnections() {
+  // 顺带清掉已经死掉的连接 —— 隧道进程没了的连接留着只会让人以为还有几条隧道
+  for (const [id, c] of connections) {
+    if (c.state === 'error' || c.state === 'stopped') connections.delete(id);
+  }
   return Array.from(connections.values()).map((c) => c.info());
 }
 
@@ -383,13 +401,52 @@ function findByWdaHost(host) {
   return null;
 }
 
+/**
+ * 清理服务重启后遗留的孤儿隧道进程。
+ *
+ * 隧道是 wifi.sh 拉起的独立进程 —— 服务重启（systemd restart）不会带走它，
+ * 结果就是：平台内存里没有这条隧道，但设备侧还占着 CoreDeviceProxy，
+ * 这时候再连一次就会撞车（iOS 的 CoreDeviceProxy 是独占的）。
+ */
+async function cleanupOrphanTunnels() {
+  const killed = [];
+  for (const pattern of ['tun-wifi.py', 'wda-remote-min/wifi.sh']) {
+    try {
+      await new Promise((resolve) => {
+        execFile(
+          'pkill',
+          ['-f', pattern],
+          { timeout: 8000 },
+          (err) => {
+            // pkill 没匹配到时退出码是 1 —— 那不是错误
+            if (!err) killed.push(pattern);
+            resolve();
+          }
+        );
+      });
+    } catch {
+      /* 忽略 */
+    }
+  }
+  if (killed.length) {
+    console.log(`[AutoQA] 已清理 ${killed.length} 条遗留的无线隧道进程`);
+  }
+  return killed;
+}
+
 /** 拆掉某台设备的旧连接（重建隧道前调用） */
 async function stopByUdid(udid) {
   const existing = findByUdid(udid);
-  if (!existing) return null;
-  connections.delete(existing.id);
-  await existing.stop().catch(() => {});
-  return existing;
+  if (existing) {
+    connections.delete(existing.id);
+    await existing.stop().catch(() => {});
+    return existing;
+  }
+  // 已经死掉的连接也顺手清掉，免得留在表里
+  for (const [id, c] of connections) {
+    if (c.udid === udid) connections.delete(id);
+  }
+  return null;
 }
 
 /** 清理所有连接（服务退出时用） */
@@ -516,6 +573,7 @@ module.exports = {
   findByUdid,
   findByWdaHost,
   stopByUdid,
+  cleanupOrphanTunnels,
   stopAll,
   listPairedDevices,
   hasPairingRecord,

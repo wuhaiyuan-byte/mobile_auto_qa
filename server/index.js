@@ -577,10 +577,14 @@ app.post('/api/devices/reconnect', async (req, res) => {
     const saved = (store.savedDevices || []).find((d) => d.serial === serial);
     const udid = saved?.udid || null;
 
-    // 隧道地址还活着就直接用（别白重建一次）
+    // 隧道还活着就直接用（别白重建一次）。
+    // 注意：连接对象可能「自称 ready」但隧道其实已经死了（进程被系统回收、
+    // 设备息屏等）—— 所以要以**真能连上**为准，不能只看状态。
     const parsed = iosWda.parseIosSerial(serial);
-    const currentHost = ip && !String(ip).startsWith('[') ? ip : parsed.host;
-    const currentPort = Number(port) || parsed.wdaPort || 8100;
+    const active = udid ? iosWireless.findByUdid(udid) : null;
+    const currentHost =
+      active?.wdaHost || (ip && !String(ip).startsWith('[') ? ip : parsed.host);
+    const currentPort = active?.wdaPort || Number(port) || parsed.wdaPort || 8100;
     const alive = await iosWda.checkWdaStatus(currentHost, currentPort, 1500);
     if (alive.online) {
       return res.json({
@@ -588,6 +592,10 @@ app.post('/api/devices/reconnect', async (req, res) => {
         serial: iosWda.makeIosSerial(currentHost, currentPort),
         message: `iOS 隧道仍在线 (${currentHost}:${currentPort} · iOS ${alive.osVersion || ''})`,
       });
+    }
+    // 自称在线但连不上 → 这条连接已经废了，先拆掉
+    if (active) {
+      await iosWireless.stopByUdid(udid);
     }
 
     // 找设备的局域网 IP：
@@ -3669,4 +3677,7 @@ server.on('upgrade', (req, socket, head) => {
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`[AutoQA Server] running at http://localhost:${PORT} (scrcpy: ${isScrcpyAvailable() ? 'ready' : 'unavailable'})`);
+  // 清理上一次服务遗留的无线隧道 —— 否则设备侧的 CoreDeviceProxy 还被占着，
+  // 新的连接会撞车（iOS 的 CoreDeviceProxy 是独占的）
+  iosWireless.cleanupOrphanTunnels().catch(() => {});
 });
