@@ -1089,6 +1089,12 @@ app.post('/api/ios/wireless/connect', async (req, res) => {
     });
   }
 
+  // 同一台设备只保留一条隧道（iOS 的 CoreDeviceProxy 是独占的）。
+  // ⚠ 顺序很重要：**先拆旧的，再建新的**。
+  // 反过来的话，stopByUdid 里的 findByUdid 会先找到刚放进表的这条新连接，
+  // 把它当成「旧的」停掉 —— 结果就是每次新增设备都连不上。
+  await iosWireless.stopByUdid(pairing.udid);
+
   const conn = new iosWireless.WirelessConnection({
     host: cleanHost,
     udid: pairing.udid,
@@ -1096,10 +1102,6 @@ app.post('/api/ios/wireless/connect', async (req, res) => {
     mode,
   });
   iosWireless.connections.set(conn.id, conn);
-
-  // 同一台设备只保留一条隧道（iOS 的 CoreDeviceProxy 是独占的）。
-  // 先把旧的拆掉，避免隧道越积越多、新旧互相踩。
-  await iosWireless.stopByUdid(pairing.udid);
 
   // 后台推进，失败也会落到 conn.state/error 上
   conn
@@ -1141,7 +1143,12 @@ app.post('/api/ios/wireless/connect', async (req, res) => {
           }
         }
       } catch (err) {
-        conn._say(`设备信息读取失败：${err.message}`);
+        // 连不上通常意味着隧道那端的 WDA 实际没起来
+        // （最常见：设备锁屏，iOS 不允许在锁屏时启动 XCTest runner）
+        conn._say(
+          `设备信息读取失败：${err.message}` +
+            '（若是连接被拒绝，多半是设备锁屏导致 WebDriverAgent 没起来 —— 请解锁后重试）'
+        );
       }
     })
     .catch(() => {

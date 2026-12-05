@@ -238,6 +238,11 @@ class WirelessConnection extends EventEmitter {
       let buffer = '';
       const timer = setTimeout(() => reject(new Error('隧道建立超时（90s）')), 90000);
       let settled = false;
+      // WDA 是否真的就绪 —— wifi.sh 的「WDA 地址 : ...」那行是**无条件打印**的
+      // （不管 WDA 起没起来都会打印），只有「✅ WDA 就绪」才代表它真的活了。
+      // 之前只看地址行 → 隧道通了但 WDA 没起也判成功 →
+      // 后面读设备信息连不上 → 设备存不进去 → 「iPhone 加不进去」。
+      let wdaReady = false;
       const done = (fn, arg) => {
         if (settled) return;
         settled = true;
@@ -253,10 +258,29 @@ class WirelessConnection extends EventEmitter {
           buffer = buffer.slice(idx + 1);
           if (!text) continue;
 
+          if (/WDA\s*就绪/.test(text)) {
+            wdaReady = true;
+            this._say('WebDriverAgent 已就绪');
+            continue;
+          }
+
           // wifi.sh 最后的地址块：「WDA 地址 : http://[fd00::1]:8100」
           const m = text.match(/WDA\s*地址\s*:\s*(\S+)/);
           if (m) {
-            done(resolve, m[1]);
+            if (wdaReady) {
+              done(resolve, m[1]);
+            } else {
+              // 隧道建好了，但 WDA 没起来 —— 最常见的原因是设备锁屏
+              // （iOS 要求解锁才能启动 XCTest/WDA runner）
+              done(
+                reject,
+                new Error(
+                  '无线隧道已建立，但 WebDriverAgent 没能启动。' +
+                    '最常见的原因是设备处于锁屏状态 —— iOS 要求解锁后才能启动 WDA。' +
+                    '请点亮并解锁 iPhone 后重试。'
+                )
+              );
+            }
             return;
           }
           // 隧道失败时 wifi.sh 会打印「!! ...」
@@ -389,10 +413,14 @@ function listConnections() {
  */
 function findByUdid(udid) {
   if (!udid) return null;
+  // 取**最新**的那条 —— Map 按插入序遍历，最后插入的才是当前这条。
+  // （之前取第一个匹配，会把刚建好的新连接当成「旧的」而误停 —— 那正是
+  //   「新增 iPhone 连不上」的根因。）
+  let hit = null;
   for (const c of connections.values()) {
-    if (c.udid === udid && c.state !== 'stopped' && c.state !== 'error') return c;
+    if (c.udid === udid && c.state !== 'stopped' && c.state !== 'error') hit = c;
   }
-  return null;
+  return hit;
 }
 
 /**
@@ -405,11 +433,12 @@ function findByUdid(udid) {
 function findByWdaHost(host) {
   const h = String(host || '').trim().replace(/^\[|\]$/g, '');
   if (!h) return null;
+  let hit = null;
   for (const c of connections.values()) {
     if (!c.wdaHost) continue;
-    if (String(c.wdaHost).replace(/^\[|\]$/g, '') === h) return c;
+    if (String(c.wdaHost).replace(/^\[|\]$/g, '') === h) hit = c;
   }
-  return null;
+  return hit;
 }
 
 /**
