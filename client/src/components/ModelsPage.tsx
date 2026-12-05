@@ -283,12 +283,22 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ config, onSave }) => {
               onChange={(e) => updateSlot(slotKey, { family: e.target.value })}
               className="w-full px-3 py-2 text-xs font-mono border border-zinc-300 rounded-md bg-white focus:outline-none focus:border-zinc-950"
             >
-              <option value="qwen3-vl">qwen3-vl（千问 3 视觉定位）</option>
-              <option value="qwen2.5-vl">qwen2.5-vl（千问 2.5 视觉）</option>
+              <option value="">（默认）通用 OpenAI 兼容 · 纯文本模型</option>
+              <option value="qwen3-vl">qwen3-vl（千问3 视觉 · OpenAI 兼容 · 定位输出 bbox）</option>
+              <option value="qwen2.5-vl">qwen2.5-vl（千问2.5 视觉 · OpenAI 兼容）</option>
+              <option value="qwen3">qwen3（千问3 纯文本 · OpenAI 兼容）</option>
+              <option value="qwen4">qwen4（千问4 纯文本）</option>
               <option value="gemini">gemini（Google AI Studio）</option>
-              <option value="openai">openai（OpenAI / MiniMax 兼容）</option>
-              <option value="doubao-seed">doubao-seed（豆包视觉）</option>
-              <option value="vlm-ui-tars">vlm-ui-tars（UI-TARS 专精）</option>
+              <option value="doubao-vision">doubao-vision（豆包视觉）</option>
+              <option value="doubao-seed">doubao-seed（豆包 Seed）</option>
+              <option value="deepseek">deepseek（DeepSeek · OpenAI 兼容）</option>
+              <option value="kimi">kimi（月之暗面 · OpenAI 兼容）</option>
+              <option value="glm-v">glm-v（智谱视觉）</option>
+              <option value="tencent-hy">tencent-hy（腾讯混元 · OpenAI 兼容）</option>
+              <option value="gpt-5">gpt-5（OpenAI）</option>
+              <option value="gpt-6">gpt-6（OpenAI）</option>
+              <option value="xiaomi-mimo">xiaomi-mimo（小米 MiMo · OpenAI 兼容）</option>
+              <option value="vlm-ui-tars">vlm-ui-tars（UI-TARS 专精定位）</option>
             </select>
           </div>
         </div>

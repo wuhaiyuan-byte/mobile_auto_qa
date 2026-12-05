@@ -1609,7 +1609,26 @@ app.get('/api/config/models', (_req, res) => {
 
 app.put('/api/config/models', (req, res) => {
   const store = readStore();
-  store.modelConfig = req.body;
+  const incoming = req.body || {};
+  // 校验 family：Midscene 只认固定枚举，填错会在跑测启动时直接失败（Invalid MIDSCENE_MODEL_FAMILY）
+  const bad = [];
+  for (const slot of ['defaultModel', 'insight', 'locate']) {
+    const family = incoming[slot]?.family;
+    if (!isValidModelFamily(family)) {
+      bad.push({ slot, family: String(family), allowed: MIDSCENE_MODEL_FAMILIES });
+    }
+  }
+  if (bad.length) {
+    return res.status(400).json({
+      ok: false,
+      error: `协议适配器（family）取值不被 Midscene 支持：${bad
+        .map((item) => `${item.slot}=${item.family}`)
+        .join('、')}`,
+      allowed: MIDSCENE_MODEL_FAMILIES,
+      hint: '网关是 OpenAI 兼容 ≠ family 填 openai。Midscene 没有 openai 这个 family；通用 OpenAI 兼容网关请用 qwen3-vl（视觉）或留空（纯文本默认适配器）。',
+    });
+  }
+  store.modelConfig = incoming;
   writeStore(store);
   res.json({ ok: true, modelConfig: store.modelConfig });
 });
@@ -2053,7 +2072,21 @@ function parseMidsceneReport(reportFilename) {
     plannedAction = null;
   }
 
-  const parsed = { filename: safeName, frames: [...frames.values()], actions };
+  // 统计「实际服务各任务的模型」（不是回显配置，而是从报告里的 usage 读真实值）
+  const modelUsage = {};
+  for (const { task } of tasks) {
+    const usage = task.log?.usage || task.usage;
+    const model = usage?.model_name || usage?.response_model_name;
+    if (!model) continue;
+    const slot = task.type === 'Planning' ? 'planning' : task.type === 'Insight' ? 'insight' : 'action';
+    modelUsage[slot] = modelUsage[slot] || new Set();
+    modelUsage[slot].add(model);
+  }
+  const modelUsageSummary = Object.fromEntries(
+    Object.entries(modelUsage).map(([slot, set]) => [slot, [...set]])
+  );
+
+  const parsed = { filename: safeName, frames: [...frames.values()], actions, modelUsage: modelUsageSummary };
   midsceneFlowCache.set(safeName, { mtimeMs: stat.mtimeMs, parsed });
   return parsed;
 }
@@ -2718,6 +2751,7 @@ app.get('/api/midscene-reports/:filename/flow', (req, res) => {
   });
   return res.json({
     filename: parsed.filename,
+    modelUsage: parsed.modelUsage || {},
     screens: screens.map((screen) => ({
       index: screen.index,
       title: `画面 ${screen.index + 1}`,

@@ -178,6 +178,8 @@ export interface ReportFlowStep {
 
 export interface ReportFlow {
   filename: string;
+  /** 实际服务各任务的模型（从 Midscene 报告的 usage 读取，不是回显配置） */
+  modelUsage?: { planning?: string[]; insight?: string[]; action?: string[] };
   screens: ReportFlowScreen[];
   steps: ReportFlowStep[];
   hasSemantics: boolean;

@@ -23,14 +23,16 @@ const DEFAULT_STORE = {
       baseUrl: 'https://api.minimax.chat/v1',
       apiKey: '',
       modelName: 'MiniMax-M3.1-Flash',
-      family: 'openai',
+      // 注意：Midscene 没有 'openai' 这个 family（详见 server/modelFamilies.js）
+      family: 'qwen3-vl',
     },
     insight: {
       enabled: true,
       baseUrl: 'https://api.minimax.chat/v1',
       apiKey: '',
       modelName: 'MiniMax-M3.1-Flash',
-      family: 'openai',
+      // 注意：Midscene 没有 'openai' 这个 family（详见 server/modelFamilies.js）
+      family: 'qwen3-vl',
     },
     locate: {
       enabled: true,

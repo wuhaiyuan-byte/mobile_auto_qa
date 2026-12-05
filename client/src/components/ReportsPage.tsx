@@ -573,6 +573,17 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                         <p className="mt-1 text-xs text-zinc-500">
                           每张卡片是一次真实手机画面，卡片下方是该画面上的业务动作；连线上的 Step NN 表示第几步业务动作。
                         </p>
+                        {reportFlow?.modelUsage && Object.keys(reportFlow.modelUsage).length > 0 && (
+                          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-zinc-500">
+                            <span className="text-zinc-400">实际使用</span>
+                            {Object.entries(reportFlow.modelUsage).map(([slot, models]) => (
+                              <span key={slot}>
+                                {slot === 'planning' ? '规划' : slot === 'insight' ? '视觉理解' : '执行'}：
+                                {models.join(' / ')}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
                       <div className="flex flex-wrap items-center gap-2 no-print">
                         <div className="inline-flex items-center rounded border border-zinc-300 bg-white overflow-hidden">
