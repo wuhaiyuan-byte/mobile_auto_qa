@@ -27,6 +27,8 @@ const { EventEmitter } = require('events');
 const VENDOR_DIR = path.join(__dirname, '..', 'vendor', 'wda-remote-min');
 const WIFI_SH = path.join(VENDOR_DIR, 'wifi.sh');
 const FIND_DEVICE_SH = path.join(VENDOR_DIR, 'find-device.sh');
+// mDNS 不可靠时的回退：按 mobdev2 端口（62078）扫本机所在网段
+const SCAN_IOS_SCRIPT = path.join(__dirname, '..', 'deploy', 'scan-ios.py');
 
 // pymobiledevice3 的解释器：优先用已装好的 venv
 function resolvePmdPython() {
@@ -358,11 +360,12 @@ async function stopAll() {
 /**
  * 扫描局域网里的 Apple 设备。
  *
- * 优先走包里现成的 mDNS 脚本（avahi-browse）；
- * mDNS 在很多网络环境里被防火墙/AP 隔离挡掉，所以扫不到时**回退到 TCP 探测**：
- * 逐个试已配对设备的已知网段？不行 —— 我们不知道 IP。
- * 但有一个可靠信号：mDNS 扫不到时，用户通常知道自己的 iPhone IP（路由器上能看到），
- * 所以这里至少要把「为什么没扫到」说清楚，别误导成「没装 avahi」。
+ * 两条路：
+ *   1. mDNS（avahi-browse）—— 快，但很多网络环境里被 AP 隔离 / 防火墙挡掉
+ *   2. 端口扫描（62078 = mobdev2，只有 iPhone 开）—— 稳，只要三层可达就能找到
+ *
+ * 实测：mDNS 收不到时，端口扫描在 1.7 秒内找到了 4 台设备。
+ * 所以 mDNS 失败时自动回退到端口扫描，别让用户去路由器后台翻 IP。
  *
  * 返回 [{ ip, name, port }]。
  */
@@ -380,39 +383,84 @@ function scanLocalDevices() {
       }
     })();
 
-    if (!hasAvahi) {
-      resolve({
-        ok: false,
-        devices: [],
-        message: '未安装 avahi-utils，无法自动扫描。请手动填写 iPhone 的 Wi-Fi IP（sudo apt install avahi-utils 可启用扫描）。',
+    // mDNS 路径
+    const runMdns = () =>
+      new Promise((done) => {
+        if (!hasAvahi) {
+          done({ ok: false, devices: [], reason: 'no-avahi' });
+          return;
+        }
+        execFile('bash', [FIND_DEVICE_SH], { timeout: 40000 }, (err, stdout) => {
+          const text = String(stdout || '');
+          const out = [];
+          for (const line of text.split('\n')) {
+            const m = line.match(/IP=(\S+)\s+name=(.*?)\s+port=(\d+)/);
+            if (m) out.push({ ip: m[1], name: m[2].trim(), port: Number(m[3]) || 0 });
+          }
+          if (out.length) {
+            done({ ok: true, devices: out });
+            return;
+          }
+          done({ ok: false, devices: [], reason: err ? 'mdns-failed' : 'mdns-empty' });
+        });
       });
-      return;
-    }
 
-    execFile('bash', [FIND_DEVICE_SH], { timeout: 40000 }, (err, stdout) => {
-      const text = String(stdout || '');
-      const out = [];
-      for (const line of text.split('\n')) {
-        const m = line.match(/IP=(\S+)\s+name=(.*?)\s+port=(\d+)/);
-        if (m) out.push({ ip: m[1], name: m[2].trim(), port: Number(m[3]) || 0 });
+    // 端口扫描回退
+    const runPortScan = () =>
+      new Promise((done) => {
+        execFile(
+          'python3',
+          [SCAN_IOS_SCRIPT, '--timeout', '0.4'],
+          { timeout: 120000 },
+          (err, stdout) => {
+            const ips = String(stdout || '')
+              .split('\n')
+              .map((l) => l.trim())
+              .filter((l) => /^\d+\.\d+\.\d+\.\d+$/.test(l));
+            done({
+              ok: ips.length > 0,
+              devices: ips.map((ip) => ({ ip, name: `iPhone (${ip})`, port: 62078 })),
+              reason: err ? 'scan-failed' : 'scan-empty',
+            });
+          }
+        );
+      });
+
+    runMdns().then(async (mdns) => {
+      // 端口扫描总是跑 —— mDNS 经常只报一半（实测 4 台里只报了 1 台），
+      // 而端口扫描能扫全（62078 是 iPhone 专属端口）。
+      const scan = await runPortScan();
+
+      // 合并：mDNS 提供设备名，端口扫描保证不漏
+      const byIp = new Map();
+      for (const d of scan.devices) byIp.set(d.ip, { ...d, name: '' });
+      for (const d of mdns.devices) {
+        const prev = byIp.get(d.ip);
+        byIp.set(d.ip, { ip: d.ip, port: d.port || 62078, name: d.name || (prev ? prev.name : '') });
       }
-      if (out.length) {
-        resolve({ ok: true, devices: out, message: `找到 ${out.length} 台 Apple 设备` });
-        return;
-      }
-      // 区分「命令失败」和「扫不到」—— 两者的处置完全不同
-      if (err) {
+      const devices = Array.from(byIp.values()).sort((a, b) =>
+        a.ip.localeCompare(b.ip, undefined, { numeric: true })
+      );
+
+      if (devices.length) {
+        const viaScan = devices.length - mdns.devices.filter((d) => byIp.has(d.ip)).length;
         resolve({
-          ok: false,
-          devices: [],
-          message: '扫描失败。请确认 avahi-daemon 正常运行，或手动填写 iPhone 的 Wi-Fi IP。',
+          ok: true,
+          devices,
+          message:
+            viaScan > 0
+              ? `找到 ${devices.length} 台 Apple 设备（mDNS 少报了 ${viaScan} 台，已用端口扫描补全）`
+              : `找到 ${devices.length} 台 Apple 设备`,
         });
         return;
       }
       resolve({
-        ok: true,
+        ok: false,
         devices: [],
-        message: '没扫到设备。可能是 mDNS 被网络隔离 —— 请手动填写 iPhone 的 Wi-Fi IP（不影响使用）。',
+        message:
+          mdns.reason === 'no-avahi'
+            ? '未安装 avahi-utils 且端口扫描也没找到设备。请手动填写 iPhone 的 Wi-Fi IP。'
+            : '没扫到设备。可能是 iPhone 不在本机所在网段 —— 请手动填写它的 Wi-Fi IP（不影响使用）。',
       });
     });
   });

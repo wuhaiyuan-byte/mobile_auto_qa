@@ -13,6 +13,7 @@ import {
   ArrowRight,
   Upload,
   Search,
+  Radar,
 } from 'lucide-react';
 import { api } from '../api';
 import type { ConnectedDeviceInfo, DeviceItem } from '../types';
@@ -359,6 +360,38 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
     } catch (err: any) {
       setRegPhase('registered');
       setErrorMsg(err?.message || '设备探测失败');
+    }
+  };
+
+  /** 上传配对记录后自动找 IP：扫局域网里开着 mobdev2 端口的设备 */
+  const handleRegAutoFind = async () => {
+    setErrorMsg('');
+    setRegPhase('probing');
+    try {
+      const scan = await api.iosWirelessScan();
+      const list = scan?.devices || [];
+      if (!list.length) {
+        setRegPhase('registered');
+        setErrorMsg(scan?.message || '没扫到 iPhone，请手动填写它的 Wi-Fi IP');
+        return;
+      }
+      // 逐个试：哪个能连上就是哪台
+      for (const d of list) {
+        const res = await api.iosRegisterProbe(d.ip, regUdid).catch(() => null);
+        if (res?.ok && res.device) {
+          setRegHost(d.ip);
+          setRegDevice(res.device);
+          setRegWda(res.wda);
+          setRegOtherApps((res.wdaCandidates || []).filter((c) => !c.isWda).slice(0, 3));
+          setRegPhase('probed');
+          return;
+        }
+      }
+      setRegPhase('registered');
+      setErrorMsg(`扫到 ${list.length} 台设备，但没一台和这份配对记录对得上 —— 请手动填写 IP`);
+    } catch (err: any) {
+      setRegPhase('registered');
+      setErrorMsg(err?.message || '自动查找失败，请手动填写 IP');
     }
   };
 
@@ -1171,6 +1204,20 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
                         placeholder="例如 192.168.3.40"
                         className="flex-1 px-3 py-2 text-xs font-mono border border-zinc-300 rounded-md focus:outline-none focus:border-zinc-950"
                       />
+                      <button
+                        type="button"
+                        onClick={handleRegAutoFind}
+                        disabled={!regUdid || regPhase === 'probing'}
+                        title="扫描局域网，自动找出这台 iPhone"
+                        className="px-3 py-2 rounded-md border border-zinc-300 text-xs font-medium text-zinc-700 hover:border-zinc-950 hover:bg-zinc-50 disabled:opacity-40 shrink-0 inline-flex items-center gap-1.5"
+                      >
+                        {regPhase === 'probing' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Radar className="w-3.5 h-3.5" />
+                        )}
+                        自动查找
+                      </button>
                       <button
                         type="button"
                         onClick={handleRegProbe}

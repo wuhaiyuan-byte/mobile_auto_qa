@@ -196,55 +196,77 @@ function probeDevice(host, udid) {
 
     const python = resolvePmdPython();
     const script = `
-import json, subprocess, sys
+import asyncio, json, subprocess, sys
 host, udid, pmd = sys.argv[1], sys.argv[2], sys.argv[3]
-out = {'ok': False, 'device': None, 'wda': None, 'wdaCandidates': [], 'error': None}
+out = {'ok': False, 'device': None, 'wda': None, 'wdaCandidates': [], 'error': None,
+       'matchedRecord': False}
 
-# 1) lockdown info → 设备名 / iOS 版本
+# 1) 用「只提供这一份配对记录」的方式连接 —— 设备接受它才算对上号。
+#    不指定 udid 的话，lockdown 会随便挑一条已知的记录，
+#    结果任何设备都像是我们的（这是之前踩到的坑）。
+async def probe_device():
+    from pymobiledevice3.lockdown import create_using_mobdev2
+    kwargs = {'hostname': host}
+    if udid:
+        kwargs['udid'] = udid
+    lockdown = await create_using_mobdev2(**kwargs)
+    try:
+        async def get(key):
+            v = lockdown.get_value(key)
+            if asyncio.iscoroutine(v):
+                v = await v
+            return v
+        info = {
+            'name': await get('DeviceName'),
+            'iosVersion': await get('ProductVersion'),
+            'udid': await get('UniqueDeviceID'),
+            'model': await get('ProductType'),
+        }
+        out['matchedRecord'] = True
+        return info
+    finally:
+        try:
+            await lockdown.close()
+        except Exception:
+            pass
+
 try:
-    r = subprocess.run([pmd, 'lockdown', 'info', '--mobdev2-host', host],
-                       capture_output=True, text=True, timeout=40)
-    info = json.loads(r.stdout) if r.stdout.strip().startswith('{') else {}
-    out['device'] = {
-        'name': info.get('DeviceName'),
-        'iosVersion': info.get('ProductVersion'),
-        'udid': info.get('UniqueDeviceID') or udid,
-        'model': info.get('ProductType'),
-    }
+    out['device'] = asyncio.run(probe_device())
 except Exception as e:
-    out['error'] = f'读取设备信息失败：{e}'
+    out['error'] = f'连接设备失败：{type(e).__name__}: {e}'
 
-# 2) apps list → 找出 WDA
+# 2) apps list → 找出 WDA（用能连上的那次）
 def looks_like_wda(app_id, meta):
     hay = ' '.join([str(app_id), str(meta.get('CFBundleDisplayName', '')),
                     str(meta.get('CFBundleName', ''))]).lower()
     return 'webdriveragent' in hay or 'wda' in hay or 'xctrunner' in hay
 
-try:
-    r = subprocess.run([pmd, 'apps', 'list', '--mobdev2-host', host],
-                       capture_output=True, text=True, timeout=60)
-    apps = json.loads(r.stdout) if r.stdout.strip().startswith('{') else {}
-    cands = []
-    for app_id, meta in apps.items():
-        if not isinstance(meta, dict):
-            continue
-        ent = meta.get('Entitlements') or {}
-        cands.append({
-            'bundleId': app_id,
-            'displayName': meta.get('CFBundleDisplayName') or app_id,
-            'signerIdentity': meta.get('SignerIdentity') or '',
-            'teamId': ent.get('com.apple.developer.team-identifier') or '',
-            'version': meta.get('CFBundleShortVersionString') or '',
-            'isWda': looks_like_wda(app_id, meta),
-        })
-    out['wdaCandidates'] = cands
-    wdas = [c for c in cands if c['isWda']]
-    if wdas:
-        out['wda'] = wdas[0]
-except Exception as e:
-    out['error'] = (out['error'] or '') + f' 读取应用列表失败：{e}'
+if out['matchedRecord']:
+    try:
+        r = subprocess.run([pmd, 'apps', 'list', '--mobdev2-host', host],
+                           capture_output=True, text=True, timeout=60)
+        apps = json.loads(r.stdout) if r.stdout.strip().startswith('{') else {}
+        cands = []
+        for app_id, meta in apps.items():
+            if not isinstance(meta, dict):
+                continue
+            ent = meta.get('Entitlements') or {}
+            cands.append({
+                'bundleId': app_id,
+                'displayName': meta.get('CFBundleDisplayName') or app_id,
+                'signerIdentity': meta.get('SignerIdentity') or '',
+                'teamId': ent.get('com.apple.developer.team-identifier') or '',
+                'version': meta.get('CFBundleShortVersionString') or '',
+                'isWda': looks_like_wda(app_id, meta),
+            })
+        out['wdaCandidates'] = cands
+        wdas = [c for c in cands if c['isWda']]
+        if wdas:
+            out['wda'] = wdas[0]
+    except Exception as e:
+        out['error'] = (out['error'] or '') + f' 读取应用列表失败：{e}'
 
-out['ok'] = out['device'] is not None
+out['ok'] = out['matchedRecord']
 print(json.dumps(out, ensure_ascii=False))
 `;
     execFile(python, ['-c', script, host, udid || '', pmd], { timeout: 120000 }, (err, stdout, stderr) => {
