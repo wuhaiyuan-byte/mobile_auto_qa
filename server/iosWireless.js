@@ -350,6 +350,48 @@ function listConnections() {
   return Array.from(connections.values()).map((c) => c.info());
 }
 
+/**
+ * 找出某台设备已有的连接。
+ *
+ * iOS 的 CoreDeviceProxy 是**独占**的 —— 同一台设备同时只能有一条隧道。
+ * 所以重建隧道前必须先把旧的那条拆掉，否则：
+ *   - 隧道越积越多（每重连一次多一条）
+ *   - 新旧隧道互相踩，记录里的地址指向一条已经死掉的隧道
+ */
+function findByUdid(udid) {
+  if (!udid) return null;
+  for (const c of connections.values()) {
+    if (c.udid === udid && c.state !== 'stopped' && c.state !== 'error') return c;
+  }
+  return null;
+}
+
+/**
+ * 找出某条活跃连接对应的 WDA 地址。
+ *
+ * iOS 的隧道地址每次重建都会变，所以运行时（截图/投屏/点击）不能只认
+ * serial 里的地址 —— 隧道重建后那个地址已经废了。
+ * 用隧道地址反查活跃连接，拿到当前真正能用的那个。
+ */
+function findByWdaHost(host) {
+  const h = String(host || '').trim().replace(/^\[|\]$/g, '');
+  if (!h) return null;
+  for (const c of connections.values()) {
+    if (!c.wdaHost) continue;
+    if (String(c.wdaHost).replace(/^\[|\]$/g, '') === h) return c;
+  }
+  return null;
+}
+
+/** 拆掉某台设备的旧连接（重建隧道前调用） */
+async function stopByUdid(udid) {
+  const existing = findByUdid(udid);
+  if (!existing) return null;
+  connections.delete(existing.id);
+  await existing.stop().catch(() => {});
+  return existing;
+}
+
 /** 清理所有连接（服务退出时用） */
 async function stopAll() {
   const list = Array.from(connections.values());
@@ -471,6 +513,9 @@ module.exports = {
   connections,
   getConnection,
   listConnections,
+  findByUdid,
+  findByWdaHost,
+  stopByUdid,
   stopAll,
   listPairedDevices,
   hasPairingRecord,

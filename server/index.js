@@ -510,8 +510,13 @@ app.get('/api/devices', async (_req, res) => {
   const saved = await Promise.all(
     (store.savedDevices || []).map(async (d) => {
       if (d.mode === 'ios-wda' || iosWda.isIosSerial(d.serial)) {
-        const { host, wdaPort } = iosWda.parseIosSerial(d.serial);
-        const st = await iosWda.checkWdaStatus(d.ip || host, d.port || wdaPort, 1800);
+        // 隧道地址每次重建都会变 —— 优先用**当前活跃连接**的地址，
+        // 记录里的可能已经指向一条死掉的隧道了
+        const active = d.udid ? iosWireless.findByUdid(d.udid) : null;
+        const { host, wdaPort } = active
+          ? { host: active.wdaHost, wdaPort: active.wdaPort }
+          : iosWda.parseIosSerial(d.serial);
+        const st = await iosWda.checkWdaStatus(host, wdaPort, 1800);
         return {
           ...d,
           mode: 'ios-wda',
@@ -605,6 +610,14 @@ app.post('/api/devices/reconnect', async (req, res) => {
         message: '这台主机没有该设备的配对记录，无法重建隧道。请重新上传 <UDID>.plist。',
       });
     }
+    // 重建隧道前先拆掉这台设备的旧隧道 ——
+    // iOS 的 CoreDeviceProxy 是独占的，同一台设备只能有一条隧道。
+    // 不拆的话隧道会越积越多，新旧互相踩，记录里的地址会指向一条死隧道。
+    const stale = await iosWireless.stopByUdid(pairing.udid);
+    if (stale) {
+      console.log(`[AutoQA] 已断开该设备旧的无线隧道，准备重建`);
+    }
+
     // bundle id 沿用设备记录里的 —— 不同设备的 WDA 可能签成不同 bundle id，
     // 换错了就起不来
     const bundleId = saved?.wdaBundleId || located.wda?.bundleId || undefined;
@@ -796,6 +809,22 @@ app.post('/api/devices/pair', async (req, res) => {
       : '配对成功！但未自动扫描到连接端口，请填写手机「无线调试」主界面上方的连接端口完成连接。',
   });
 });
+
+/**
+ * 解析 iOS 设备**当前**的 WDA 地址。
+ *
+ * iOS 的隧道地址每次重建都会变 —— serial 里存的那个可能已经指向一条
+ * 死掉的隧道。所以先按隧道地址反查活跃连接，拿到现在真正能用的那个；
+ * 查不到才退回 serial 里的地址。
+ */
+function resolveIosEndpoint(serial) {
+  const parsed = iosWda.parseIosSerial(serial);
+  const active = iosWireless.findByWdaHost(parsed.host);
+  if (active && active.wdaHost) {
+    return { host: active.wdaHost, wdaPort: active.wdaPort || parsed.wdaPort };
+  }
+  return parsed;
+}
 
 function saveConfirmedDeviceToStore(device) {
   const store = readStore();
@@ -1051,6 +1080,10 @@ app.post('/api/ios/wireless/connect', async (req, res) => {
     mode,
   });
   iosWireless.connections.set(conn.id, conn);
+
+  // 同一台设备只保留一条隧道（iOS 的 CoreDeviceProxy 是独占的）。
+  // 先把旧的拆掉，避免隧道越积越多、新旧互相踩。
+  await iosWireless.stopByUdid(pairing.udid);
 
   // 后台推进，失败也会落到 conn.state/error 上
   conn
@@ -1533,7 +1566,7 @@ async function getOrInitDeviceSettings(serial) {
   let detected = { width: 1080, height: 2400, density: 480 };
   if (isIos) {
     try {
-      const { host, wdaPort } = iosWda.parseIosSerial(serial);
+      const { host, wdaPort } = resolveIosEndpoint(serial);
       const info = await iosWda.getIosDeviceInfo(host, wdaPort);
       detected = { width: info.screenWidth, height: info.screenHeight, density: info.density };
     } catch {
@@ -1588,7 +1621,7 @@ app.post('/api/devices/:serial/detect-resolution', async (req, res) => {
   const current = await getOrInitDeviceSettings(serial);
   if (iosWda.isIosSerial(serial)) {
     try {
-      const { host, wdaPort } = iosWda.parseIosSerial(serial);
+      const { host, wdaPort } = resolveIosEndpoint(serial);
       const info = await iosWda.getIosDeviceInfo(host, wdaPort);
       const next = {
         ...current,
@@ -1724,7 +1757,7 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
       try { prevIos.cleanup(); } catch {}
       activeStreams.delete(serial);
     }
-    const { host, wdaPort } = iosWda.parseIosSerial(serial);
+    const { host, wdaPort } = resolveIosEndpoint(serial);
     const store = readStore();
     const savedIos = (store.savedDevices || []).find((d) => d.serial === serial);
     const mjpegPort = Number(savedIos?.mjpegPort) || 9100;
@@ -2004,7 +2037,7 @@ app.get('/api/devices/:serial/screenshot', async (req, res) => {
     }
   }
   if (iosWda.isIosSerial(serial)) {
-    const { host, wdaPort } = iosWda.parseIosSerial(serial);
+    const { host, wdaPort } = resolveIosEndpoint(serial);
     const snap = await iosWda.captureIosScreenshot(host, wdaPort);
     if (!snap.ok) {
       return res.status(502).json({ ok: false, error: snap.error });
@@ -2044,7 +2077,7 @@ app.post('/api/devices/:serial/action', async (req, res) => {
     return res.json({ ok: true, message: demoState.lastAction });
   }
   if (iosWda.isIosSerial(serial)) {
-    const { host, wdaPort } = iosWda.parseIosSerial(serial);
+    const { host, wdaPort } = resolveIosEndpoint(serial);
     const result = await iosWda.performIosAction(host, wdaPort, action);
     return res.json(result);
   }

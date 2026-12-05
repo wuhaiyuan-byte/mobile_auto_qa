@@ -29,7 +29,14 @@ export default function App() {
     setActiveDevice((prev) => {
       const remembered = localStorage.getItem('autoqa_active_device');
       if (prev) {
-        const still = res.devices.find((d) => d.serial === prev.serial || (prev.ip && d.ip === prev.ip));
+        // iOS 设备重建无线隧道后 serial 和 ip 都会变（隧道地址每次都不一样），
+        // 所以要靠 **UDID** 认同一台设备 —— 否则预览会失联到别的设备上。
+        const still = res.devices.find(
+          (d) =>
+            d.serial === prev.serial ||
+            (prev.udid && d.udid === prev.udid) ||
+            (prev.ip && d.ip === prev.ip)
+        );
         if (still) return still;
       }
       if (remembered) {
