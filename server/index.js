@@ -17,6 +17,7 @@ const { WebSocketServer } = require('ws');
 const { readStore, writeStore } = require('./store');
 const adb = require('./adb');
 const iosWda = require('./iosWda');
+const iosWireless = require('./iosWireless');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
 const { runNativeLiveTest, normalizeChatEndpoint, postJsonIpv4 } = require('./visionRunner');
 const scrcpyStream = require('./scrcpyStream');
@@ -163,7 +164,10 @@ function buildMidsceneBlocks(suite, deviceSerial, modelConfig, options = {}) {
       const { host, wdaPort } = iosWda.parseIosSerial(deviceSerial);
       deviceBlock = {
         ios: {
-          wdaHost: host,
+          // Midscene 内部按 `http://${wdaHost}:${wdaPort}` 拼 URL，
+          // 而无线隧道给的设备地址是 IPv6 —— URL 里的 IPv6 字面量必须带方括号，
+          // 否则 new URL() 会抛 "Invalid URL"。
+          wdaHost: iosWda.toUrlHost(host),
           wdaPort,
         },
       };
@@ -818,6 +822,123 @@ app.post('/api/devices/connect-ios', async (req, res) => {
       message: `连接 WDA 失败 (${cleanHost}:${portNum})：${err.message}`,
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// iPhone 无线连接（Wi-Fi 隧道 + 远程 WDA）
+//
+// 与上面的 connect-ios 的区别：那个要求用户自己在 Mac + Xcode 里跑 WDA
+// 并把 8100 暴露到局域网；而 iOS 的 8100 并不对外开放，
+// 必须先经 Wi-Fi lockdown 建隧道才能访问 —— 这里把已验证的隧道方案接进来。
+//
+// 建隧道要 30~90s，所以是异步的：先创建连接拿 id，再轮询状态。
+// ---------------------------------------------------------------------------
+
+/** 本机是否具备无线连接的先决条件（配对记录 + pymobiledevice3） */
+app.get('/api/ios/wireless/preflight', (_req, res) => {
+  const pairing = iosWireless.hasPairingRecord();
+  const pmdBin = iosWireless.resolvePmdBin();
+  const pmdPy = iosWireless.resolvePmdPython();
+  const paired = iosWireless.listPairedDevices();
+  res.json({
+    ok: true,
+    ready: Boolean(pairing.ok && pmdBin),
+    hasPairingRecord: Boolean(pairing.ok),
+    pairingUdid: pairing.udid,
+    pairedDevices: paired.map((d) => d.udid),
+    pymobiledevice3: Boolean(pmdBin),
+    pymobiledevice3Bin: pmdBin,
+    python: pmdPy,
+  });
+});
+
+/** 扫描局域网里的 Apple 设备（mDNS，走包里的 find-device.sh） */
+app.get('/api/ios/wireless/scan', async (_req, res) => {
+  const result = await iosWireless.scanLocalDevices();
+  res.json(result);
+});
+
+/** 创建一条无线连接（异步建隧道） */
+app.post('/api/ios/wireless/connect', async (req, res) => {
+  const { host, udid, bundle, mode, save = false, name } = req.body || {};
+  const cleanHost = String(host || '').trim().replace(/^https?:\/\//i, '').split('/')[0].trim();
+  if (!cleanHost) {
+    return res.json({ ok: false, message: '请填写 iPhone 的 Wi-Fi IP 地址' });
+  }
+
+  const pairing = iosWireless.hasPairingRecord(udid);
+  if (!pairing.ok) {
+    return res.json({
+      ok: false,
+      message: udid
+        ? `这台主机没有该设备（${udid}）的配对记录，无法建立无线连接`
+        : '这台主机还没有任何 iPhone 配对记录，无法建立无线连接',
+    });
+  }
+
+  const conn = new iosWireless.WirelessConnection({
+    host: cleanHost,
+    udid: pairing.udid,
+    bundle,
+    mode,
+  });
+  iosWireless.connections.set(conn.id, conn);
+
+  // 后台推进，失败也会落到 conn.state/error 上
+  conn
+    .start()
+    .then(async () => {
+      // 顺手把设备信息取出来（顺带验证 WDA 真的可用）
+      try {
+        const info = await iosWda.getIosDeviceInfo(conn.wdaHost, conn.wdaPort, 9100);
+        conn.deviceInfo = { ...conn.deviceInfo, ...info };
+        if (save) {
+          const record = saveConfirmedDeviceToStore({
+            ...info,
+            name: name?.trim() || info.displayName,
+            mode: 'ios-wda',
+            ip: conn.wdaHost,
+            port: conn.wdaPort,
+            mjpegPort: 9100,
+            note: `iPhone 无线连接（${conn.mode === 'kernel' ? '内核隧道' : '用户态隧道'} · ${cleanHost}）`,
+          });
+          conn.deviceInfo.savedId = record.id;
+        }
+      } catch (err) {
+        conn._say(`设备信息读取失败：${err.message}`);
+      }
+    })
+    .catch(() => {
+      /* 错误已在 conn.error 里 */
+    });
+
+  res.json({
+    ok: true,
+    connectionId: conn.id,
+    mode: conn.mode,
+    message: '正在建立无线连接…',
+  });
+});
+
+/** 轮询连接进度 */
+app.get('/api/ios/wireless/status/:id', (req, res) => {
+  const conn = iosWireless.getConnection(req.params.id);
+  if (!conn) return res.json({ ok: false, message: '连接不存在或已过期' });
+  res.json({ ok: true, connection: conn.info() });
+});
+
+/** 断开无线连接 */
+app.post('/api/ios/wireless/disconnect/:id', async (req, res) => {
+  const conn = iosWireless.getConnection(req.params.id);
+  if (!conn) return res.json({ ok: true, message: '连接已不存在' });
+  await conn.stop();
+  iosWireless.connections.delete(conn.id);
+  res.json({ ok: true, message: '已断开无线连接' });
+});
+
+/** 列出所有无线连接 */
+app.get('/api/ios/wireless/connections', (_req, res) => {
+  res.json({ ok: true, connections: iosWireless.listConnections() });
 });
 
 app.post('/api/devices/confirm-add', async (req, res) => {

@@ -6,9 +6,49 @@ function isIosSerial(serial) {
   return String(serial || '').startsWith('ios://');
 }
 
+/**
+ * 解析 ios:// 序列号。
+ *
+ * host 可能是 IPv4（192.168.3.40）、IPv6（fd00::1）、带方括号的 IPv6（[fd00::1]）
+ * —— 无线隧道给出的就是最后一种，所以这里必须能把方括号剥掉、
+ * 让 Node 的 http.request 能正确识别为 IPv6 字面量。
+ */
 function parseIosSerial(serial) {
   const raw = String(serial || '').replace(/^ios:\/\//, '').trim();
-  const [hostPart, portPart] = raw.split(':');
+  let hostPart;
+  let portPart;
+
+  if (raw.startsWith('[')) {
+    // [fd00::1]:8100
+    const close = raw.indexOf(']');
+    hostPart = raw.slice(1, close > 0 ? close : undefined);
+    const rest = raw.slice(close > 0 ? close + 1 : 0);
+    portPart = rest.startsWith(':') ? rest.slice(1) : '';
+  } else {
+    const idx = raw.lastIndexOf(':');
+    if (idx >= 0) {
+      const tail = raw.slice(idx + 1);
+      const head = raw.slice(0, idx);
+      // 判定规则（按优先级）：
+      //  1. 尾段是纯数字且 ≤5 位 → 那是端口
+      //  2. 否则如果 head 里还有冒号 → 无括号的 IPv6，整串都是 host
+      //  3. 否则 → IPv4:port
+      if (/^\d{1,5}$/.test(tail) && !head.includes(':')) {
+        hostPart = head;
+        portPart = tail;
+      } else if (head.includes(':')) {
+        hostPart = raw;
+        portPart = '';
+      } else {
+        hostPart = head;
+        portPart = tail;
+      }
+    } else {
+      hostPart = raw;
+      portPart = '';
+    }
+  }
+
   return {
     host: (hostPart || '').trim(),
     wdaPort: Number(portPart) || 8100,
@@ -16,7 +56,29 @@ function parseIosSerial(serial) {
 }
 
 function makeIosSerial(host, wdaPort = 8100) {
-  return `ios://${String(host || '').trim()}:${Number(wdaPort) || 8100}`;
+  const h = String(host || '').trim();
+  // IPv6 字面量在 URL/host 语境里要加方括号
+  const needsBracket = h.includes(':') && !h.startsWith('[');
+  const normalized = needsBracket ? `[${h}]` : h;
+  return `ios://${normalized}:${Number(wdaPort) || 8100}`;
+}
+
+/** 判断 host 是否是 IPv6 字面量 */
+function isIpv6Host(host) {
+  const h = String(host || '').trim().replace(/^\[|\]$/g, '');
+  return h.includes(':');
+}
+
+/**
+ * 转成能直接放进 URL 的 host 形式。
+ *
+ * IPv6 字面量在 URL 里必须写成 [fd00::1]，否则 `new URL('http://fd00::1:8100')`
+ * 会抛 "Invalid URL"（无线隧道给的正是这种地址）。
+ */
+function toUrlHost(host) {
+  const h = String(host || '').trim().replace(/^\[|\]$/g, '');
+  if (!h) return h;
+  return h.includes(':') ? `[${h}]` : h;
 }
 
 function wdaRequest(host, port, method, reqPath, body = null, timeout = 5000) {
@@ -28,13 +90,16 @@ function wdaRequest(host, port, method, reqPath, body = null, timeout = 5000) {
       headers['Content-Length'] = Buffer.byteLength(payload);
     }
 
+    const rawHost = String(host || '').trim().replace(/^\[|\]$/g, '');
+
     const req = http.request(
       {
-        hostname: host,
+        hostname: rawHost,
         port: Number(port) || 8100,
         path: reqPath,
         method,
-        family: 4,
+        // 无线隧道给的设备地址是 IPv6（fd00::1 之类），不能强制 IPv4
+        family: isIpv6Host(rawHost) ? 6 : 4,
         timeout,
         headers,
       },
@@ -353,13 +418,15 @@ function startIosMjpegProxy(host, mjpegPort, wdaPort, res, onJpegFrame) {
   };
 
   // Primary: connect directly to WDA MJPEG port (9100)
+  const rawMjpegHost = String(host || '').trim().replace(/^\[|\]$/g, '');
   upReq = http.request(
     {
-      hostname: host,
+      hostname: rawMjpegHost,
       port: Number(mjpegPort) || 9100,
       path: '/',
       method: 'GET',
-      family: 4,
+      // 无线隧道给的设备地址是 IPv6，不能强制 IPv4
+      family: isIpv6Host(rawMjpegHost) ? 6 : 4,
       timeout: 5000,
     },
     (upRes) => {
@@ -429,6 +496,8 @@ module.exports = {
   isIosSerial,
   parseIosSerial,
   makeIosSerial,
+  isIpv6Host,
+  toUrlHost,
   checkWdaStatus,
   ensureWdaSession,
   getIosDeviceInfo,

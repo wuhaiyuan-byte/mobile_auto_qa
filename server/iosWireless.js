@@ -1,0 +1,393 @@
+/**
+ * iPhone 无线连接管理器。
+ *
+ * 平台原本要求「用户自己在 Mac + Xcode 里跑 WebDriverAgent，再手填 IP:8100」。
+ * 但 iOS 的 WDA 只绑设备回环，Wi-Fi 直连 8100 会被丢 SYN
+ * （见 vendor/wda-remote-min/README.md「为什么必须建隧道」）。
+ * 唯一通路是 CoreDevice 隧道。
+ *
+ * 这里不重造轮子：直接复用 vendor/wda-remote-min 里已经验证过的方案 ——
+ *   sudo bash wifi.sh   →  建内核 TUN + 通过隧道起 WDA runner + 等就绪
+ * 之后设备在主机上表现为一个真实可路由的 IPv6（TUN 侧 ::2 是本机，::1 是设备），
+ * 所以平台侧可以直接连 http://[fdXX::1]:8100，无需任何额外中继。
+ *
+ * 地址推算规则与包里的 wda-http.py 保持一致：
+ *   `ip -6 addr show` 里匹配 `inet6 (fd[0-9a-f:]+)::2/\d+` → 设备侧是同前缀的 ::1
+ *
+ * 连接生命周期：
+ *   start()  →  拉起 wifi.sh（常驻） → 解析出 WDA 地址 → ready
+ *   stop()   →  结束进程，隧道随之拆除
+ */
+const { spawn, execFile } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { EventEmitter } = require('events');
+
+const VENDOR_DIR = path.join(__dirname, '..', 'vendor', 'wda-remote-min');
+const WIFI_SH = path.join(VENDOR_DIR, 'wifi.sh');
+const FIND_DEVICE_SH = path.join(VENDOR_DIR, 'find-device.sh');
+
+// pymobiledevice3 的解释器：优先用已装好的 venv
+function resolvePmdPython() {
+  const candidates = [
+    process.env.PYMOBILEDEVICE3_PYTHON,
+    path.join(os.homedir(), '.venvs', 'pymobiledevice3', 'bin', 'python'),
+    path.join(os.homedir(), '.venv-pymobiledevice3', 'bin', 'python'),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c)) return c;
+    } catch {}
+  }
+  return 'python3';
+}
+
+function resolvePmdBin() {
+  const candidates = [
+    process.env.PYMOBILEDEVICE3_BIN,
+    path.join(os.homedir(), '.venvs', 'pymobiledevice3', 'bin', 'pymobiledevice3'),
+    path.join(os.homedir(), '.venv-pymobiledevice3', 'bin', 'pymobiledevice3'),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c)) return c;
+    } catch {}
+  }
+  return null;
+}
+
+/** 配对记录是否就位（没有它连不上设备） */
+function hasPairingRecord(udid) {
+  const dirs = [
+    path.join(os.homedir(), '.local', 'share', 'pymobiledevice3'),
+    path.join(os.homedir(), '.pymobiledevice3'),
+    path.join(VENDOR_DIR, 'pair-record'),
+  ];
+  for (const dir of dirs) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      const files = fs.readdirSync(dir).filter((f) => f.endsWith('.plist'));
+      if (!udid) {
+        if (files.length) return { ok: true, udid: files[0].replace(/\.plist$/, ''), path: path.join(dir, files[0]) };
+        continue;
+      }
+      const hit = files.find((f) => f.replace(/\.plist$/, '') === udid);
+      if (hit) return { ok: true, udid, path: path.join(dir, hit) };
+    } catch {}
+  }
+  return { ok: false, udid: udid || null, path: null };
+}
+
+/** 列出已配对的设备（从配对记录反推） */
+function listPairedDevices() {
+  const out = new Map();
+  const dirs = [
+    path.join(os.homedir(), '.local', 'share', 'pymobiledevice3'),
+    path.join(os.homedir(), '.pymobiledevice3'),
+    path.join(VENDOR_DIR, 'pair-record'),
+  ];
+  for (const dir of dirs) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.plist'))) {
+        const udid = f.replace(/\.plist$/, '');
+        if (!out.has(udid)) out.set(udid, { udid, recordPath: path.join(dir, f) });
+      }
+    } catch {}
+  }
+  return Array.from(out.values());
+}
+
+/**
+ * 从 `ip -6 addr show` 推算隧道内设备地址。
+ * 与 vendor/wda-remote-min/wda-http.py 的 discover_host 同一规则：
+ * TUN 接口的 ::2 是本机侧，同前缀的 ::1 就是设备侧。
+ */
+function detectTunnelDeviceAddress() {
+  try {
+    const out = require('child_process').execFileSync('ip', ['-6', 'addr', 'show'], {
+      encoding: 'utf8',
+      timeout: 4000,
+    });
+    const m = out.match(/inet6 (fd[0-9a-f:]+)::2\/\d+/);
+    if (m) return m[1] + '::1';
+  } catch {}
+  return null;
+}
+
+/**
+ * 一个正在运行的无线连接。
+ */
+class WirelessConnection extends EventEmitter {
+  constructor(options) {
+    super();
+    this.id = `ioswifi-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    this.host = String(options.host || '').trim();
+    this.udid = options.udid || null;
+    this.bundle = options.bundle || 'com.wuhy.wda.runner.xctrunner';
+
+    this.state = 'idle'; // idle | starting | ready | error | stopped
+    this.progress = []; // 面向用户的一行行进展说明
+    this.error = null;
+    this.wdaHost = null; // 形如 [fd00::1]
+    this.wdaPort = 8100;
+    this.deviceAddress = null;
+
+    this._child = null;
+    this._stopped = false;
+    this._sudoHinted = false;
+  }
+
+  _say(line) {
+    this.progress.push(line);
+    this.emit('progress', line);
+  }
+
+  _setState(state, error = null) {
+    this.state = state;
+    this.error = error;
+    this.emit('state', { state, error });
+  }
+
+  async start() {
+    if (!this.host) {
+      this._setState('error', '请填写 iPhone 的 Wi-Fi IP 地址');
+      throw new Error(this.error);
+    }
+
+    const pairing = hasPairingRecord(this.udid);
+    if (!pairing.ok) {
+      this._setState('error', '这台主机还没有该 iPhone 的配对记录，无法建立无线连接');
+      throw new Error(this.error);
+    }
+    this.udid = this.udid || pairing.udid;
+
+    this._setState('starting');
+    this._say(`正在通过 Wi-Fi 连接 ${this.host}…`);
+
+    try {
+      await this._startTunnel();
+    } catch (err) {
+      // 失败必须落到状态上，否则前端会一直停在「连接中」
+      await this._cleanup();
+      this._setState('error', err?.message || '无线连接失败');
+      throw err;
+    }
+
+    this._setState('ready');
+    return this.info();
+  }
+
+  /**
+   * 拉起 vendor 的 wifi.sh（需要 root —— 只内核 TUN 这一处要）。
+   *
+   * wifi.sh 会依次完成：建隧道 → 通过隧道起 WDA runner → 轮询等就绪，
+   * 最后打印「WDA 地址 : http://[ADDR]:8100」。我们直接解析这个地址。
+   *
+   * root 的取得方式：平台服务本身通常就是 root 跑的（这时直接执行）；
+   * 否则用 sudo 提权。wifi.sh 内部还有一处 sudo —— 在 root 下是空操作。
+   */
+  async _startTunnel() {
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    this._say(isRoot ? '正在建立无线隧道…' : '正在建立无线隧道（需要 root 权限，正在提权）…');
+
+    const python = resolvePmdPython();
+    const pmdBin = resolvePmdBin();
+    const cmd = isRoot ? 'bash' : 'sudo';
+
+    const child = spawn(cmd, ['bash', WIFI_SH], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        PYTHONUNBUFFERED: '1',
+        WDA_DEVICE_HOST: this.host,
+        WDA_XCTRUNNER: this.bundle,
+        // 覆盖脚本里写死的解释器路径（换机器/换 venv 时也能用）
+        ...(python ? { WDA_PYTHON: python } : {}),
+        ...(pmdBin ? { WDA_PMD: pmdBin } : {}),
+      },
+    });
+    this._child = child;
+
+    const address = await new Promise((resolve, reject) => {
+      let buffer = '';
+      const timer = setTimeout(() => reject(new Error('隧道建立超时（90s）')), 90000);
+      let settled = false;
+      const done = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn(arg);
+      };
+
+      child.stdout.on('data', (buf) => {
+        buffer += buf.toString();
+        let idx;
+        while ((idx = buffer.indexOf('\n')) >= 0) {
+          const text = buffer.slice(0, idx).trim();
+          buffer = buffer.slice(idx + 1);
+          if (!text) continue;
+
+          // wifi.sh 最后的地址块：「WDA 地址 : http://[fd00::1]:8100」
+          const m = text.match(/WDA\s*地址\s*:\s*(\S+)/);
+          if (m) {
+            done(resolve, m[1]);
+            return;
+          }
+          // 隧道失败时 wifi.sh 会打印「!! ...」
+          if (/^!!/.test(text)) {
+            done(reject, new Error(text.replace(/^!!\s*/, '').slice(0, 160)));
+            return;
+          }
+          // 中途的进度提示
+          if (/^==>/.test(text)) this._say(text.replace(/^==>\s*/, '').slice(0, 120));
+        }
+      });
+
+      // stderr 单独累积：exit 可能先于 stderr 事件到达，判定要等两者都齐
+      let stderrText = '';
+      child.stderr.on('data', (b) => {
+        const text = String(b).trim();
+        if (!text) return;
+        stderrText += `\n${text}`;
+        const last = text.split('\n').slice(-1)[0].slice(0, 160);
+        this._say(`[隧道] ${last}`);
+        if (/sudo|no new privileges|permission denied/i.test(text) && !this._sudoHinted) {
+          this._sudoHinted = true;
+          this._say('提示：建立内核隧道需要 root 权限。请用有 sudo 权限的账号启动平台服务。');
+        }
+      });
+
+      child.on('error', (err) => {
+        done(reject, new Error(`无法启动隧道：${err.message}`));
+      });
+      child.on('exit', (code) => {
+        // 隧道进程退出通常就是 sudo 不可用 —— 给一句用户看得懂的话
+        const sudoIssue =
+          this._sudoHinted ||
+          /no new privileges|not in the sudoers|permission denied/i.test(stderrText);
+        const detail = sudoIssue
+          ? '建立无线隧道需要 root 权限。请用有 sudo 权限的账号启动平台服务后重试。'
+          : `隧道进程意外退出（code ${code}）。请确认 iPhone 已解锁、已开启「无线连接」，且与本机同一 Wi-Fi。`;
+        done(reject, new Error(detail));
+      });
+    });
+
+    // 地址形如 http://[fd00::1]:8100
+    let host = address;
+    let port = 8100;
+    const urlMatch = address.match(/^(?:https?:\/\/)?\[([^\]]+)\](?::(\d+))?/);
+    if (urlMatch) {
+      host = `[${urlMatch[1]}]`;
+      port = Number(urlMatch[2]) || 8100;
+    }
+    this.deviceAddress = host.replace(/^\[|\]$/g, '');
+    this.wdaHost = host;
+    this.wdaPort = port;
+    this._say(`WDA 已就绪：${this.wdaHost}:${this.wdaPort}`);
+
+    // 兜底：wifi.sh 的输出若没解析出来，用与 wda-http.py 相同规则反推
+    if (!this.deviceAddress) {
+      const detected = detectTunnelDeviceAddress();
+      if (detected) {
+        this.deviceAddress = detected;
+        this.wdaHost = `[${detected}]`;
+        this._say(`已从 TUN 接口推算设备地址：${this.wdaHost}`);
+      }
+    }
+  }
+
+  info() {
+    return {
+      id: this.id,
+      host: this.host,
+      udid: this.udid,
+      state: this.state,
+      wdaHost: this.wdaHost,
+      wdaPort: this.wdaPort,
+      deviceAddress: this.deviceAddress,
+      progress: this.progress,
+      error: this.error,
+    };
+  }
+
+  async _cleanup() {
+    const child = this._child;
+    this._child = null;
+    if (!child || child.killed) return;
+    try {
+      child.kill('SIGTERM');
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    try {
+      if (!child.killed) child.kill('SIGKILL');
+    } catch {}
+  }
+
+  async stop() {
+    if (this._stopped) return;
+    this._stopped = true;
+    await this._cleanup();
+    this._setState('stopped');
+  }
+}
+
+/** 活跃连接表 */
+const connections = new Map();
+
+function getConnection(id) {
+  return connections.get(id) || null;
+}
+
+function listConnections() {
+  return Array.from(connections.values()).map((c) => c.info());
+}
+
+/** 清理所有连接（服务退出时用） */
+async function stopAll() {
+  const list = Array.from(connections.values());
+  connections.clear();
+  await Promise.all(list.map((c) => c.stop().catch(() => {})));
+}
+
+/**
+ * 扫描局域网里的 Apple 设备（走包里现成的 mDNS 脚本）。
+ * 返回 [{ ip, name, port }]。
+ */
+function scanLocalDevices() {
+  return new Promise((resolve) => {
+    execFile(
+      'bash',
+      [FIND_DEVICE_SH],
+      { timeout: 40000 },
+      (err, stdout) => {
+        const text = String(stdout || '');
+        const out = [];
+        for (const line of text.split('\n')) {
+          const m = line.match(/IP=(\S+)\s+name=(.*?)\s+port=(\d+)/);
+          if (m) out.push({ ip: m[1], name: m[2].trim(), port: Number(m[3]) || 0 });
+        }
+        if (!out.length && err) {
+          resolve({ ok: false, devices: [], message: '扫描失败：需要 avahi-utils（sudo apt install avahi-utils）' });
+          return;
+        }
+        resolve({ ok: true, devices: out, message: out.length ? `找到 ${out.length} 台 Apple 设备` : '没扫到设备' });
+      }
+    );
+  });
+}
+
+module.exports = {
+  WirelessConnection,
+  connections,
+  getConnection,
+  listConnections,
+  stopAll,
+  listPairedDevices,
+  hasPairingRecord,
+  scanLocalDevices,
+  detectTunnelDeviceAddress,
+  resolvePmdPython,
+  resolvePmdBin,
+};

@@ -15,7 +15,7 @@ import {
 import { api } from '../api';
 import type { ConnectedDeviceInfo, DeviceItem } from '../types';
 
-type ConnectMethod = 'qr' | 'pair' | 'wifi' | 'usb' | 'ios';
+type ConnectMethod = 'qr' | 'pair' | 'wifi' | 'usb' | 'ios' | 'ioswireless';
 
 interface AddDeviceWizardProps {
   open: boolean;
@@ -52,6 +52,21 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
   // Step 2 states: iOS WDA
   const [iosEndpoint, setIosEndpoint] = useState<string>(`${defaultIp}:8100`);
   const [iosMjpegPort, setIosMjpegPort] = useState<string>('9100');
+
+  // Step 2 states: iPhone 无线连接（Wi-Fi 隧道）
+  const [wifiHost, setWifiHost] = useState<string>('');
+  const [wifiScanning, setWifiScanning] = useState(false);
+  const [wifiDevices, setWifiDevices] = useState<{ ip: string; name: string; port: number }[]>([]);
+  const [wifiPreflight, setWifiPreflight] = useState<{
+    ready: boolean;
+    hasPairingRecord: boolean;
+    pairingUdid: string | null;
+    pymobiledevice3: boolean;
+  } | null>(null);
+  const [wifiConnectionId, setWifiConnectionId] = useState<string | null>(null);
+  const [wifiProgress, setWifiProgress] = useState<string[]>([]);
+  const [wifiStatus, setWifiStatus] = useState<string>('');
+  const [wifiPhase, setWifiPhase] = useState<'idle' | 'connecting' | 'ready' | 'failed'>('idle');
 
   // Step 2 states: USB
   const [usbDevices, setUsbDevices] = useState<ConnectedDeviceInfo[]>([]);
@@ -107,6 +122,73 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
     return () => clearInterval(timer);
   }, [open, step, method, qrSessionId]);
 
+  // 进入「iPhone 无线连接」时先做先决条件自检 + 扫描局域网设备
+  useEffect(() => {
+    if (!open || step !== 2 || method !== 'ioswireless') return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const pre = await api.iosWirelessPreflight();
+        if (!cancelled) setWifiPreflight(pre);
+      } catch {
+        if (!cancelled) setWifiPreflight(null);
+      }
+      setWifiScanning(true);
+      try {
+        const scan = await api.iosWirelessScan();
+        if (!cancelled && scan?.devices?.length) setWifiDevices(scan.devices);
+      } catch {
+        /* 扫不到不阻塞，用户可以手填 IP */
+      } finally {
+        if (!cancelled) setWifiScanning(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, step, method]);
+
+  // 无线连接进度轮询（建隧道 30~90s，必须给用户实时反馈）
+  useEffect(() => {
+    if (!open || !wifiConnectionId) return;
+    const timer = setInterval(async () => {
+      try {
+        const res = await api.iosWirelessStatus(wifiConnectionId);
+        const conn = res.connection;
+        if (!conn) return;
+        setWifiProgress(conn.progress || []);
+        if (conn.state === 'ready') {
+          clearInterval(timer);
+          setWifiPhase('ready');
+          setWifiStatus(`已连通：${conn.wdaHost}:${conn.wdaPort}`);
+          // 拿到 WDA 地址后走一遍标准确认流程，保证后续步骤与其它设备一致
+          try {
+            const info = await api.connectIosWda({
+              host: conn.wdaHost || '',
+              wdaPort: conn.wdaPort,
+              mjpegPort: 9100,
+            });
+            if (info?.device) {
+              setConfirmedInfo(info.device);
+              setCustomName(info.device.displayName);
+              setStep(3);
+            }
+          } catch {
+            setWifiPhase('failed');
+            setErrorMsg('隧道已建立，但读取设备信息失败');
+          }
+        } else if (conn.state === 'error') {
+          clearInterval(timer);
+          setWifiPhase('failed');
+          setErrorMsg(conn.error || '无线连接失败');
+        }
+      } catch {
+        /* 单次轮询失败不中断，等下一次 */
+      }
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [open, wifiConnectionId]);
+
   if (!open) return null;
 
   const startQrFlow = async () => {
@@ -160,6 +242,45 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
       ip: (ip || '').trim(),
       port: Number(portStr) || fallbackPort,
     };
+  };
+
+  // ---- iPhone 无线连接 ----
+
+  const rescanWifiDevices = async () => {
+    setWifiScanning(true);
+    try {
+      const scan = await api.iosWirelessScan();
+      setWifiDevices(scan?.devices || []);
+      if (!scan?.devices?.length) setErrorMsg(scan?.message || '没扫到设备，可直接手填 iPhone 的 Wi-Fi IP');
+    } catch (err: any) {
+      setErrorMsg(err?.message || '扫描失败');
+    } finally {
+      setWifiScanning(false);
+    }
+  };
+
+  const startWifiConnect = async () => {
+    setErrorMsg('');
+    const host = wifiHost.trim();
+    if (!host) {
+      setErrorMsg('请填写 iPhone 的 Wi-Fi IP 地址');
+      return;
+    }
+    setWifiPhase('connecting');
+    setWifiProgress([]);
+    setWifiStatus('正在准备…');
+    try {
+      const res = await api.iosWirelessConnect({ host });
+      if (!res.ok) {
+        setWifiPhase('failed');
+        setErrorMsg(res.message || '发起无线连接失败');
+        return;
+      }
+      setWifiConnectionId(res.connectionId || null);
+    } catch (err: any) {
+      setWifiPhase('failed');
+      setErrorMsg(err?.message || '发起无线连接失败');
+    }
   };
 
   const handlePairSubmit = async (e: React.FormEvent) => {
@@ -433,8 +554,8 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
                 </button>
 
                 <button
-                  onClick={() => handleChooseMethod('ios')}
-                  className="sm:col-span-2 text-left p-4 rounded-lg border border-zinc-300 bg-white hover:border-zinc-950 transition-colors group"
+                  onClick={() => handleChooseMethod('ioswireless')}
+                  className="sm:col-span-2 text-left p-4 rounded-lg border-2 border-zinc-950 bg-white hover:bg-zinc-50 transition-colors group"
                 >
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-3">
@@ -443,13 +564,38 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
                       </div>
                       <div>
                         <div className="text-sm font-semibold text-zinc-950 flex items-center gap-2">
-                          iOS 无线 WDA 连接
-                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-100 border border-zinc-300 text-zinc-700">
-                            iPhone / iPad
+                          iPhone 无线连接
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-950 text-white">
+                            推荐
                           </span>
                         </div>
                         <div className="text-xs text-zinc-500 mt-0.5">
-                          通过局域网 WebDriverAgent（默认 8100 控制 + 9100 投屏）无线接入 iPhone，复用全部测试用例。
+                          不用插 USB、不用 Mac —— 平台自动建无线隧道并接管 iPhone 上的 WebDriverAgent。
+                        </div>
+                      </div>
+                    </div>
+                    <ArrowRight className="w-4 h-4 text-zinc-400 group-hover:text-zinc-950 shrink-0" />
+                  </div>
+                </button>
+
+                <button
+                  onClick={() => handleChooseMethod('ios')}
+                  className="sm:col-span-2 text-left p-4 rounded-lg border border-zinc-200 hover:border-zinc-950 bg-white transition-colors group"
+                >
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-md bg-zinc-100 border border-zinc-200 text-zinc-800 flex items-center justify-center">
+                        <Smartphone className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <div className="text-sm font-semibold text-zinc-950 flex items-center gap-2">
+                          iOS 已有 WDA 地址
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-100 border border-zinc-300 text-zinc-700">
+                            高级
+                          </span>
+                        </div>
+                        <div className="text-xs text-zinc-500 mt-0.5">
+                          你已在 Mac + Xcode 里跑起 WebDriverAgent，直接填 <code className="font-mono">IP:8100</code> 接入。
                         </div>
                       </div>
                     </div>
@@ -666,12 +812,156 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
                 </div>
               )}
 
-              {/* 2E: iOS WDA */}
+              {/* 2E: iPhone 无线连接 */}
+              {method === 'ioswireless' && (
+                <div className="space-y-4">
+                  {/* 先决条件自检 */}
+                  {wifiPreflight && !wifiPreflight.ready && (
+                    <div className="p-3 rounded-lg bg-zinc-50 border border-zinc-300 text-xs text-zinc-700 leading-relaxed">
+                      <div className="font-semibold text-zinc-950 mb-1.5">还差一步就能连上</div>
+                      <ul className="space-y-1.5">
+                        {!wifiPreflight.hasPairingRecord && (
+                          <li className="flex gap-2">
+                            <span className="text-zinc-400">○</span>
+                            <span>
+                              这台主机还没有 iPhone 的配对记录。用 Linux 插一次 USB 跑{' '}
+                              <code className="font-mono">pymobiledevice3 lockdown pair</code>
+                              ，或在 iPhone 上信任本机。
+                            </span>
+                          </li>
+                        )}
+                        {!wifiPreflight.pymobiledevice3 && (
+                          <li className="flex gap-2">
+                            <span className="text-zinc-400">○</span>
+                            <span>
+                              缺少 pymobiledevice3。执行{' '}
+                              <code className="font-mono">bash setup.sh &lt;设备IP&gt;</code> 安装。
+                            </span>
+                          </li>
+                        )}
+                      </ul>
+                    </div>
+                  )}
+
+                  {wifiPreflight?.ready && (
+                    <div className="p-3 rounded-lg bg-zinc-50 border border-zinc-200 text-xs text-zinc-700 leading-relaxed">
+                      <div className="flex items-center gap-2 mb-1">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-zinc-950" />
+                        <span className="font-semibold text-zinc-950">环境已就绪</span>
+                      </div>
+                      <div>
+                        已配对设备 <code className="font-mono">{wifiPreflight.pairingUdid}</code>
+                        。iPhone 需与本机同一 Wi-Fi，并已开启「无线连接」。
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 扫描到的设备 */}
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs text-zinc-500">局域网内的 iPhone：</span>
+                    <button
+                      type="button"
+                      onClick={rescanWifiDevices}
+                      disabled={wifiScanning}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-zinc-300 text-xs text-zinc-700 hover:border-zinc-950"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${wifiScanning ? 'animate-spin' : ''}`} />
+                      {wifiScanning ? '扫描中' : '重新扫描'}
+                    </button>
+                  </div>
+
+                  {wifiDevices.length > 0 && (
+                    <div className="space-y-2">
+                      {wifiDevices.map((d) => (
+                        <button
+                          key={d.ip}
+                          type="button"
+                          onClick={() => setWifiHost(d.ip)}
+                          disabled={wifiPhase === 'connecting'}
+                          className={`w-full text-left p-3.5 rounded-lg border flex items-center justify-between transition-colors ${
+                            wifiHost === d.ip
+                              ? 'border-zinc-950 bg-zinc-50'
+                              : 'border-zinc-200 hover:border-zinc-950'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-sm font-semibold text-zinc-950 truncate">{d.name}</div>
+                            <div className="text-xs font-mono text-zinc-500 mt-0.5">{d.ip}</div>
+                          </div>
+                          <span className="text-xs font-medium text-zinc-950 shrink-0">
+                            {wifiHost === d.ip ? '已选择 ✓' : '选择 →'}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* 手填 IP */}
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700 mb-1">
+                      iPhone 的 Wi-Fi IP
+                    </label>
+                    <input
+                      value={wifiHost}
+                      onChange={(e) => setWifiHost(e.target.value)}
+                      placeholder="例如 192.168.3.40"
+                      disabled={wifiPhase === 'connecting'}
+                      className="w-full px-3 py-2 text-xs font-mono border border-zinc-300 rounded-md focus:outline-none focus:border-zinc-950 disabled:opacity-60"
+                    />
+                  </div>
+
+                  {/* 连接进度 */}
+                  {wifiPhase === 'connecting' && (
+                    <div className="p-3.5 rounded-lg border border-zinc-950 bg-zinc-50 space-y-2.5">
+                      <div className="flex items-center gap-2">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-950" />
+                        <span className="text-xs font-semibold text-zinc-950">正在建立无线隧道…</span>
+                      </div>
+                      <div className="text-[11px] text-zinc-500 leading-relaxed">
+                        需要 30~90 秒：平台会建 Wi-Fi 隧道、启动 iPhone 上的 WebDriverAgent，
+                        再接管它。请保持 iPhone 解锁且在屏幕上。
+                      </div>
+                      {wifiProgress.length > 0 && (
+                        <div className="space-y-1 pt-1 border-t border-zinc-200">
+                          {wifiProgress.map((line, i) => (
+                            <div key={i} className="text-[11px] font-mono text-zinc-600 leading-relaxed">
+                              {line}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {wifiPhase === 'ready' && (
+                    <div className="p-3.5 rounded-lg border border-zinc-950 bg-zinc-50 flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-zinc-950" />
+                      <span className="text-xs font-semibold text-zinc-950">{wifiStatus}</span>
+                    </div>
+                  )}
+
+                  {wifiPhase !== 'connecting' && (
+                    <button
+                      type="button"
+                      onClick={startWifiConnect}
+                      disabled={!wifiHost.trim()}
+                      className="w-full py-2.5 rounded-md bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 disabled:opacity-50 inline-flex items-center justify-center gap-2"
+                    >
+                      建立无线连接
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* 2F: iOS WDA */}
               {method === 'ios' && (
                 <form onSubmit={handleIosWdaSubmit} className="space-y-4">
                   <div className="p-3 rounded-lg bg-zinc-50 border border-zinc-200 text-xs text-zinc-600 leading-relaxed">
-                    请先用 Mac + Xcode 在 iPhone 上运行 <strong>WebDriverAgentRunner (⌘+U)</strong>，确认控制台打印出{' '}
-                    <code className="font-mono text-zinc-900">http://&lt;iPhone_IP&gt;:8100</code> 后，在下方填入地址即可无线连通。
+                    适用于你已经在别处把 WebDriverAgent 跑起来的情况（例如 Mac + Xcode 的{' '}
+                    <strong>WebDriverAgentRunner (⌘+U)</strong>，或已建好隧道后的{' '}
+                    <code className="font-mono text-zinc-900">http://[fd00::1]:8100</code>）。
+                    <br />
+                    没有现成地址的话，用上面的「<strong>iPhone 无线连接</strong>」更快 —— 平台会自动搞定隧道。
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

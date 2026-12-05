@@ -80,6 +80,18 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   const [sizeMode, setSizeMode] = useState<'ppx' | 'fit'>('fit');
   const [settingsReadySerial, setSettingsReadySerial] = useState<string | null>(null);
   const [tempMjpegFallback, setTempMjpegFallback] = useState(false);
+  // iPhone 无线连接（Wi-Fi 隧道）会话
+  const [wirelessConnections, setWirelessConnections] = useState<
+    {
+      id: string;
+      host: string;
+      state: string;
+      wdaHost: string | null;
+      wdaPort: number;
+      progress: string[];
+      error: string | null;
+    }[]
+  >([]);
 
   const dragStartRef = useRef<{ x: number; y: number; clientX: number; clientY: number } | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -111,6 +123,13 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
     };
   }, [activeDevice?.serial]);
 
+  // 无线连接会话：进入页面时拉一次，之后每 5s 刷新（建隧道期间状态会变）
+  useEffect(() => {
+    loadWirelessConnections();
+    const timer = setInterval(loadWirelessConnections, 5000);
+    return () => clearInterval(timer);
+  }, []);
+
   const handleReconnectDevice = async (d: DeviceItem) => {
     setReconnectingId(d.id);
     setFeedback(null);
@@ -128,6 +147,27 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
       setFeedback({ ok: false, text: err.message });
     } finally {
       setReconnectingId(null);
+    }
+  };
+
+  const loadWirelessConnections = async () => {
+    try {
+      const res = await api.iosWirelessConnections();
+      setWirelessConnections(res.connections || []);
+    } catch {
+      /* 拉不到就当没有 */
+    }
+  };
+
+  const handleDisconnectWireless = async (id: string) => {
+    setFeedback(null);
+    try {
+      const res = await api.iosWirelessDisconnect(id);
+      setFeedback({ ok: res.ok, text: res.message });
+      await loadWirelessConnections();
+      await onRefresh();
+    } catch (err: any) {
+      setFeedback({ ok: false, text: err.message });
     }
   };
 
@@ -507,12 +547,59 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
             })}
           </div>
 
+          {/* iPhone 无线连接会话 */}
+          {wirelessConnections.length > 0 && (
+            <div className="pt-3 border-t border-zinc-100 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-zinc-700">iPhone 无线隧道</span>
+                <span className="text-[11px] font-mono text-zinc-400">
+                  {wirelessConnections.length} SESSION
+                </span>
+              </div>
+              {wirelessConnections.map((c) => (
+                <div
+                  key={c.id}
+                  className="p-3 rounded-lg border border-zinc-200 bg-zinc-50 flex items-start justify-between gap-3"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          c.state === 'ready'
+                            ? 'bg-zinc-950'
+                            : c.state === 'error'
+                            ? 'bg-red-500'
+                            : 'bg-zinc-300 animate-pulse'
+                        }`}
+                      />
+                      <span className="text-xs font-semibold text-zinc-950 font-mono">
+                        {c.wdaHost || c.host}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-zinc-500 mt-1 font-mono truncate">
+                      {c.state === 'ready'
+                        ? `已连通 · ${c.wdaHost}:${c.wdaPort}`
+                        : c.error || (c.progress[c.progress.length - 1] || '连接中…')}
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => handleDisconnectWireless(c.id)}
+                    title="断开无线连接"
+                    className="p-1.5 rounded border border-zinc-200 bg-white text-zinc-500 hover:border-zinc-950 hover:text-zinc-950 shrink-0"
+                  >
+                    <Unlink className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
           <button
             onClick={() => setWizardOpen(true)}
             className="w-full py-3.5 rounded-lg border border-dashed border-zinc-300 hover:border-zinc-950 text-xs font-medium text-zinc-600 hover:text-zinc-950 flex items-center justify-center gap-2 transition-colors"
           >
             <QrCode className="w-4 h-4" />
-            新增测试设备（支持扫码配对 / 配对码 / Wi-Fi / USB）
+            新增测试设备（扫码配对 / 配对码 / Wi-Fi / USB / iPhone 无线）
           </button>
         </div>
 

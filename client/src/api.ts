@@ -55,6 +55,75 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  // ---- iPhone 无线连接（Wi-Fi 隧道 + 远程 WDA）----
+
+  /** 先决条件自检：配对记录 / pymobiledevice3 是否就位 */
+  iosWirelessPreflight: () =>
+    request<{
+      ok: boolean;
+      ready: boolean;
+      hasPairingRecord: boolean;
+      pairingUdid: string | null;
+      pairedDevices: string[];
+      pymobiledevice3: boolean;
+      pymobiledevice3Bin: string | null;
+      python: string;
+    }>('/api/ios/wireless/preflight'),
+
+  /** 扫描局域网里的 Apple 设备（mDNS） */
+  iosWirelessScan: () =>
+    request<{ ok: boolean; devices: { ip: string; name: string; port: number }[]; message: string }>(
+      '/api/ios/wireless/scan'
+    ),
+
+  /** 发起无线连接（异步建隧道，30~90s） */
+  iosWirelessConnect: (payload: { host: string; udid?: string; bundle?: string; save?: boolean; name?: string }) =>
+    request<{ ok: boolean; connectionId?: string; message: string }>('/api/ios/wireless/connect', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  /** 轮询连接进度 */
+  iosWirelessStatus: (id: string) =>
+    request<{
+      ok: boolean;
+      message?: string;
+      connection?: {
+        id: string;
+        host: string;
+        udid: string | null;
+        state: string;
+        wdaHost: string | null;
+        wdaPort: number;
+        deviceAddress: string | null;
+        progress: string[];
+        error: string | null;
+      };
+    }>(`/api/ios/wireless/status/${encodeURIComponent(id)}`),
+
+  /** 断开无线连接 */
+  iosWirelessDisconnect: (id: string) =>
+    request<{ ok: boolean; message: string }>(`/api/ios/wireless/disconnect/${encodeURIComponent(id)}`, {
+      method: 'POST',
+    }),
+
+  /** 列出所有无线连接会话 */
+  iosWirelessConnections: () =>
+    request<{
+      ok: boolean;
+      connections: {
+        id: string;
+        host: string;
+        udid: string | null;
+        state: string;
+        wdaHost: string | null;
+        wdaPort: number;
+        deviceAddress: string | null;
+        progress: string[];
+        error: string | null;
+      }[];
+    }>('/api/ios/wireless/connections'),
+
   pairWifi: (payload: { ip: string; port: number; pairingCode: string }) =>
     request<{
       ok: boolean;

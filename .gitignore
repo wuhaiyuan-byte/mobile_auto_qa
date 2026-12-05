@@ -7,3 +7,9 @@ data/store.json
 .env
 .runtime/
 .review/
+
+# Midscene 跑测产物
+midscene_run/
+
+# iPhone 配对记录是设备凭据，绝不入 Git（安装时从用户本机复制）
+vendor/wda-remote-min/pair-record/
