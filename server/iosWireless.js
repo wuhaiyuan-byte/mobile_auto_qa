@@ -204,6 +204,10 @@ class WirelessConnection extends EventEmitter {
     const args = cmd === 'sudo' ? ['-E', 'bash', WIFI_SH] : ['bash', WIFI_SH];
     const child = spawn(cmd, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
+      // 独立进程组：wifi.sh 会再拉起 tun-wifi.py（孙进程）。
+      // 只杀 wifi.sh 的话，SIGKILL 来不及跑它的 trap，孙进程就变孤儿了 ——
+      // 隧道进程还在跑，但平台以为已经停了，设备侧的 CoreDeviceProxy 还被占着。
+      detached: true,
       env: {
         ...process.env,
         PYTHONUNBUFFERED: '1',
@@ -336,13 +340,20 @@ class WirelessConnection extends EventEmitter {
     const child = this._child;
     this._child = null;
     if (!child || child.killed) return;
-    try {
-      child.kill('SIGTERM');
-    } catch {}
+    // 杀整个进程组（detached: true 时子进程自成一组）——
+    // 这样 wifi.sh 和它拉起的 tun-wifi.py 一起收掉，不留孤儿。
+    const killGroup = (signal) => {
+      try {
+        process.kill(-child.pid, signal);
+      } catch {
+        try {
+          child.kill(signal);
+        } catch {}
+      }
+    };
+    killGroup('SIGTERM');
     await new Promise((resolve) => setTimeout(resolve, 800));
-    try {
-      if (!child.killed) child.kill('SIGKILL');
-    } catch {}
+    killGroup('SIGKILL');
   }
 
   async stop() {
@@ -466,6 +477,10 @@ async function ensureConnection({ udid, host, bundle }) {
   if (last && !last.failed && Date.now() - last.at < 5000) {
     return { ok: false, reason: 'too-soon', connection: existing || null };
   }
+  // 用户刚手动取消过 → 别急着又拉起来
+  if (isSuppressed(udid)) {
+    return { ok: false, reason: 'suppressed', connection: existing || null };
+  }
 
   // 先拆旧的（iOS 的 CoreDeviceProxy 是独占的）
   await stopByUdid(udid);
@@ -488,11 +503,16 @@ async function ensureConnection({ udid, host, bundle }) {
 }
 
 /** 拆掉某台设备的旧连接（重建隧道前调用） */
-async function stopByUdid(udid) {
+async function stopByUdid(udid, options = {}) {
   const existing = findByUdid(udid);
   if (existing) {
     connections.delete(existing.id);
     await existing.stop().catch(() => {});
+    // 用户主动取消 → 抑制一段时间的自动重连，
+    // 否则守护器会立刻把它拉起来，等于「取消」没生效
+    if (options.manual) {
+      suppressedUntil.set(udid, Date.now() + MANUAL_SUPPRESS_MS);
+    }
     return existing;
   }
   // 已经死掉的连接也顺手清掉，免得留在表里
@@ -500,6 +520,21 @@ async function stopByUdid(udid) {
     if (c.udid === udid) connections.delete(id);
   }
   return null;
+}
+
+/** 手动取消后，多久之内不自动重连 */
+const MANUAL_SUPPRESS_MS = 5 * 60 * 1000;
+const suppressedUntil = new Map();
+
+/** 这台设备是否被手动抑制了自动重连 */
+function isSuppressed(udid) {
+  const until = suppressedUntil.get(udid);
+  if (!until) return false;
+  if (Date.now() > until) {
+    suppressedUntil.delete(udid);
+    return false;
+  }
+  return true;
 }
 
 /** 清理所有连接（服务退出时用） */
@@ -627,6 +662,7 @@ module.exports = {
   findByWdaHost,
   ensureConnection,
   stopByUdid,
+  isSuppressed,
   cleanupOrphanTunnels,
   stopAll,
   listPairedDevices,

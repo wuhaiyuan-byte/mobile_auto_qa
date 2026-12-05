@@ -30,6 +30,9 @@ async function sweep() {
     if (!iosDevices.length) return;
 
     for (const d of iosDevices) {
+      // 用户刚手动取消过 → 这段时间别自动拉起来
+      if (iosWireless.isSuppressed(d.udid)) continue;
+
       const active = iosWireless.findByUdid(d.udid);
       if (active && (active.state === 'ready' || active.state === 'starting')) continue;
 

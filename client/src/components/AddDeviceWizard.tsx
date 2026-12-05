@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   X,
   QrCode,
@@ -81,9 +81,13 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
 
   // 建隧道期间的连接状态（注册流程用）
   const [connId, setConnId] = useState<string | null>(null);
+  // 卸载兜底用：effect 闭包里拿到的 connId 可能是旧的
+  const connIdRef = useRef<string | null>(null);
   const [connProgress, setConnProgress] = useState<string[]>([]);
   const [connStatus, setConnStatus] = useState<string>('');
-  const [connPhase, setConnPhase] = useState<'idle' | 'connecting' | 'ready' | 'failed'>('idle');
+  const [connPhase, setConnPhase] = useState<
+    'idle' | 'connecting' | 'ready' | 'failed' | 'cancelled'
+  >('idle');
 
   // Step 2 states: USB
   const [usbDevices, setUsbDevices] = useState<ConnectedDeviceInfo[]>([]);
@@ -155,6 +159,63 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
       cancelled = true;
     };
   }, [open, step, method]);
+
+  /**
+   * 取消正在进行的无线连接。
+   *
+   * 建隧道可能卡很久（设备没解锁、签名过期…）。用户关窗口或点「停止」时，
+   * 必须把后台那个连接**真的停掉** —— 否则隧道进程会留着占着
+   * iOS 的 CoreDeviceProxy（独占资源），下次连接直接撞车。
+   */
+  const cancelConnection = useCallback(
+    async (id?: string | null) => {
+      const target = id || connIdRef.current;
+      connIdRef.current = null;
+      setConnId(null);
+      setConnPhase('cancelled');
+      setConnStatus('已取消');
+      // 回到「已探测」这一步，按钮才能重新出现（可以再连一次）
+      setRegPhase((prev) => (prev === 'connecting' ? 'probed' : prev));
+      if (!target) return;
+      try {
+        await api.iosWirelessDisconnect(target);
+      } catch {
+        /* 后端已经不在了也算取消成功 */
+      }
+    },
+    []
+  );
+
+  // 关窗口 / 切换连接方式 → 取消后台那个连接
+  const handleCancel = useCallback(() => {
+    cancelConnection();
+  }, [cancelConnection]);
+
+  // 向导关闭时（无论是点 X、按 ESC 还是父组件把它关掉）一律取消
+  useEffect(() => {
+    if (open) return;
+    // 关掉了：如果还有连接在跑，停掉它
+    const id = connIdRef.current;
+    if (id) {
+      api.iosWirelessDisconnect(id).catch(() => {});
+      connIdRef.current = null;
+    }
+    setConnId(null);
+    setConnPhase('idle');
+    setConnProgress([]);
+    setConnStatus('');
+    // 如果是在「连接中」被关掉的，回到「已探测」—— 下次打开还能直接重连
+    setRegPhase((prev) => (prev === 'connecting' ? 'probed' : prev));
+  }, [open]);
+
+  // 卸载时也要兜底
+  useEffect(() => {
+    return () => {
+      // 组件卸载时 connId 可能已被清空，这里用 ref 兜底
+      const id = connIdRef.current;
+      if (id) api.iosWirelessDisconnect(id).catch(() => {});
+    };
+  }, []);
 
   // 无线连接进度轮询（建隧道 30~90s，必须给用户实时反馈）
   useEffect(() => {
@@ -380,6 +441,7 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
         setErrorMsg(res.message || '发起无线连接失败');
         return;
       }
+      connIdRef.current = res.connectionId || null;
       setConnId(res.connectionId || null);
     } catch (err: any) {
       setRegPhase('probed');
@@ -507,11 +569,15 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
             <h2 className="text-base font-semibold mt-0.5">添加测试机（Android / iOS）</h2>
           </div>
           <button
+            data-testid="wizard-close"
             onClick={() => {
               cleanupQr();
+              // 关窗口 = 取消正在进行的连接（否则后台隧道会一直占着设备）
+              handleCancel();
               onClose();
             }}
             className="p-1.5 rounded text-zinc-400 hover:text-white hover:bg-zinc-800"
+            title="关闭（会取消正在进行的连接）"
           >
             <X className="w-4 h-4" />
           </button>
@@ -663,6 +729,7 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
               <button
                 onClick={() => {
                   cleanupQr();
+                  handleCancel();
                   setErrorMsg('');
                   setStep(1);
                 }}
@@ -1072,16 +1139,35 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
                       onClick={handleRegConnect}
                       className="w-full py-2.5 rounded-md bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 inline-flex items-center justify-center gap-2"
                     >
-                      注册并连接
+                      {connPhase === 'cancelled' ? '重新连接' : '注册并连接'}
                     </button>
+                  )}
+
+                  {/* 已取消 */}
+                  {connPhase === 'cancelled' && (
+                    <div className="text-[11px] text-zinc-600 bg-zinc-50 border border-zinc-200 rounded px-2.5 py-1.5 leading-relaxed">
+                      已取消这次连接 —— 后台的隧道进程也一并停掉了，不会占着设备。
+                    </div>
                   )}
 
                   {/* 建隧道进度（30~90 秒，必须给实时反馈） */}
                   {connPhase === 'connecting' && (
                     <div className="p-3.5 rounded-lg border border-zinc-950 bg-zinc-50 space-y-2.5">
-                      <div className="flex items-center gap-2">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-950" />
-                        <span className="text-xs font-semibold text-zinc-950">正在建立无线隧道…</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-950 shrink-0" />
+                          <span className="text-xs font-semibold text-zinc-950 truncate">
+                            正在建立无线隧道…
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => cancelConnection()}
+                          className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded border border-zinc-400 bg-white text-[11px] font-medium text-zinc-700 hover:border-zinc-950 hover:text-zinc-950"
+                        >
+                          <X className="w-3 h-3" />
+                          停止
+                        </button>
                       </div>
                       <div className="text-[11px] text-zinc-500 leading-relaxed">
                         需要 30~90 秒：平台会建 Wi-Fi 隧道、启动设备上的 WebDriverAgent，

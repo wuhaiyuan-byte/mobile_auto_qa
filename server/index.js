@@ -1167,8 +1167,9 @@ app.get('/api/ios/wireless/status/:id', (req, res) => {
 app.post('/api/ios/wireless/disconnect/:id', async (req, res) => {
   const conn = iosWireless.getConnection(req.params.id);
   if (!conn) return res.json({ ok: true, message: '连接已不存在' });
-  await conn.stop();
-  iosWireless.connections.delete(conn.id);
+  // manual=true：用户主动取消 —— 抑制一段时间的自动重连，
+  // 否则守护器立刻又把它拉起来，「取消」等于没生效
+  await iosWireless.stopByUdid(conn.udid, { manual: true });
   res.json({ ok: true, message: '已断开无线连接' });
 });
 
