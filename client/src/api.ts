@@ -124,6 +124,44 @@ export const api = {
       }[];
     }>('/api/ios/wireless/connections'),
 
+  // ---- iPhone 设备注册（上传配对记录）----
+
+  /** 校验并安装配对记录 */
+  iosRegisterPair: (payload: { filename: string; contentBase64: string }) =>
+    request<{
+      ok: boolean;
+      message: string;
+      udid?: string;
+      installed?: { user: boolean; root: boolean };
+      warnings?: string[];
+    }>('/api/ios/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  /** 探测设备信息与 WDA 签名 */
+  iosRegisterProbe: (host: string, udid?: string) =>
+    request<{
+      ok: boolean;
+      message: string;
+      device: { name: string | null; iosVersion: string | null; udid: string | null; model: string | null } | null;
+      wda: {
+        bundleId: string;
+        displayName: string;
+        signerIdentity: string;
+        teamId: string;
+        version: string;
+      } | null;
+      wdaCandidates: {
+        bundleId: string;
+        displayName: string;
+        signerIdentity: string;
+        teamId: string;
+        version: string;
+        isWda: boolean;
+      }[];
+    }>(`/api/ios/register/probe?host=${encodeURIComponent(host)}${udid ? `&udid=${encodeURIComponent(udid)}` : ''}`),
+
   pairWifi: (payload: { ip: string; port: number; pairingCode: string }) =>
     request<{
       ok: boolean;

@@ -18,6 +18,7 @@ const { readStore, writeStore } = require('./store');
 const adb = require('./adb');
 const iosWda = require('./iosWda');
 const iosWireless = require('./iosWireless');
+const iosRegister = require('./iosRegister');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
 const { runNativeLiveTest, normalizeChatEndpoint, postJsonIpv4 } = require('./visionRunner');
 const scrcpyStream = require('./scrcpyStream');
@@ -943,6 +944,83 @@ app.post('/api/ios/wireless/disconnect/:id', async (req, res) => {
 app.get('/api/ios/wireless/connections', (_req, res) => {
   res.json({ ok: true, connections: iosWireless.listConnections() });
 });
+
+// ---------------------------------------------------------------------------
+// iPhone 设备注册（新增路径，与既有连接流程互不影响）
+//
+// 用户只需要给一个文件：<UDID>.plist（lockdown 配对记录）。
+// 其余信息全部自动获取：
+//   - 设备名 / iOS 版本  ← lockdown info
+//   - WDA bundle id      ← apps list（不管签成什么 bundle id 都能认出来）
+//   - 签名身份 / team    ← apps list 的 SignerIdentity / Entitlements
+// ---------------------------------------------------------------------------
+
+/** 校验并安装配对记录 */
+app.post('/api/ios/register', async (req, res) => {
+  const { filename = '', contentBase64 = '' } = req.body || {};
+  if (!contentBase64) {
+    return res.json({ ok: false, message: '没有收到配对记录内容' });
+  }
+
+  const udid = iosRegister.udidFromFilename(filename);
+  if (!udid) {
+    return res.json({
+      ok: false,
+      message:
+        '文件名不对 —— 配对记录必须命名为 <UDID>.plist（例如 00008020-001C181811A3002E.plist）。UDID 就是文件名里那一串。',
+    });
+  }
+
+  let buffer;
+  try {
+    buffer = Buffer.from(contentBase64, 'base64');
+  } catch {
+    return res.json({ ok: false, message: '配对记录内容不是有效的 base64' });
+  }
+  if (!buffer.length) {
+    return res.json({ ok: false, message: '配对记录内容为空' });
+  }
+
+  const check = await iosRegister.validatePairRecord(buffer, filename);
+  if (!check.ok) {
+    return res.json({ ok: false, message: check.error || '配对记录校验失败' });
+  }
+
+  const installed = await iosRegister.installPairRecord(udid, buffer);
+  const warnings = [];
+  if (!installed.root) {
+    warnings.push(
+      installed.rootError ||
+        '未能写入 root 目录 —— 建隧道时可能读不到该配对记录（需要免密 sudo）'
+    );
+  }
+
+  res.json({
+    ok: true,
+    udid,
+    installed: { user: installed.user, root: installed.root },
+    warnings,
+    message: `配对记录已注册：${udid}`,
+  });
+});
+
+/** 探测设备信息 + WDA 签名 */
+app.get('/api/ios/register/probe', async (req, res) => {
+  const host = String(req.query.host || '').trim();
+  const udid = String(req.query.udid || '').trim();
+  if (!host) {
+    return res.json({ ok: false, message: '请提供 iPhone 的 Wi-Fi IP' });
+  }
+  const result = await iosRegister.probeDevice(host, udid);
+  res.json({
+    ok: Boolean(result.ok),
+    device: result.device || null,
+    wda: result.wda || null,
+    wdaCandidates: result.wdaCandidates || [],
+    message: result.error || (result.ok ? '探测完成' : '探测失败'),
+  });
+});
+
 
 app.post('/api/devices/confirm-add', async (req, res) => {
   const payload = req.body || {};

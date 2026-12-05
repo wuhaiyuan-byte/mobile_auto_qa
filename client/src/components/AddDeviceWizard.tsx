@@ -11,11 +11,13 @@ import {
   RefreshCw,
   Smartphone,
   ArrowRight,
+  Upload,
+  Search,
 } from 'lucide-react';
 import { api } from '../api';
 import type { ConnectedDeviceInfo, DeviceItem } from '../types';
 
-type ConnectMethod = 'qr' | 'pair' | 'wifi' | 'usb' | 'ios' | 'ioswireless';
+type ConnectMethod = 'qr' | 'pair' | 'wifi' | 'usb' | 'ios' | 'ioswireless' | 'iosregister';
 
 interface AddDeviceWizardProps {
   open: boolean;
@@ -67,6 +69,21 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
   const [wifiProgress, setWifiProgress] = useState<string[]>([]);
   const [wifiStatus, setWifiStatus] = useState<string>('');
   const [wifiPhase, setWifiPhase] = useState<'idle' | 'connecting' | 'ready' | 'failed'>('idle');
+
+  // Step 2 states: 注册新 iPhone（上传配对记录）
+  const [regFileName, setRegFileName] = useState<string>('');
+  const [regUdid, setRegUdid] = useState<string>('');
+  const [regPhase, setRegPhase] = useState<'idle' | 'uploading' | 'registered' | 'probing' | 'probed' | 'connecting'>('idle');
+  const [regWarnings, setRegWarnings] = useState<string[]>([]);
+  const [regHost, setRegHost] = useState<string>('');
+  const [regDevice, setRegDevice] = useState<{ name: string | null; iosVersion: string | null } | null>(null);
+  const [regWda, setRegWda] = useState<{
+    bundleId: string;
+    displayName: string;
+    signerIdentity: string;
+    teamId: string;
+  } | null>(null);
+  const [regOtherApps, setRegOtherApps] = useState<{ bundleId: string; signerIdentity: string }[]>([]);
 
   // Step 2 states: USB
   const [usbDevices, setUsbDevices] = useState<ConnectedDeviceInfo[]>([]);
@@ -279,6 +296,97 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
       setWifiConnectionId(res.connectionId || null);
     } catch (err: any) {
       setWifiPhase('failed');
+      setErrorMsg(err?.message || '发起无线连接失败');
+    }
+  };
+
+  // ---- 注册新 iPhone（上传配对记录）----
+
+  const handleRegFile = async (file: File) => {
+    setErrorMsg('');
+    setRegPhase('uploading');
+    setRegUdid('');
+    setRegWarnings([]);
+    setRegDevice(null);
+    setRegWda(null);
+    setRegOtherApps([]);
+    try {
+      const buf = await file.arrayBuffer();
+      let binary = '';
+      const bytes = new Uint8Array(buf);
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+      }
+      const res = await api.iosRegisterPair({
+        filename: file.name,
+        contentBase64: btoa(binary),
+      });
+      if (!res.ok) {
+        setRegPhase('idle');
+        setErrorMsg(res.message || '配对记录注册失败');
+        return;
+      }
+      setRegFileName(file.name);
+      setRegUdid(res.udid || '');
+      setRegWarnings(res.warnings || []);
+      setRegPhase('registered');
+    } catch (err: any) {
+      setRegPhase('idle');
+      setErrorMsg(err?.message || '配对记录上传失败');
+    }
+  };
+
+  const handleRegProbe = async () => {
+    setErrorMsg('');
+    const host = regHost.trim();
+    if (!host) {
+      setErrorMsg('请填写 iPhone 的 Wi-Fi IP 地址');
+      return;
+    }
+    setRegPhase('probing');
+    try {
+      const res = await api.iosRegisterProbe(host, regUdid);
+      if (!res.ok) {
+        setRegPhase('registered');
+        setErrorMsg(res.message || '设备探测失败');
+        return;
+      }
+      setRegDevice(res.device);
+      setRegWda(res.wda);
+      setRegOtherApps((res.wdaCandidates || []).filter((c) => !c.isWda).slice(0, 3));
+      setRegPhase('probed');
+    } catch (err: any) {
+      setRegPhase('registered');
+      setErrorMsg(err?.message || '设备探测失败');
+    }
+  };
+
+  const handleRegConnect = async () => {
+    setErrorMsg('');
+    const host = regHost.trim();
+    if (!host) {
+      setErrorMsg('请填写 iPhone 的 Wi-Fi IP 地址');
+      return;
+    }
+    setRegPhase('connecting');
+    setWifiProgress([]);
+    setWifiStatus('正在准备…');
+    try {
+      const res = await api.iosWirelessConnect({
+        host,
+        udid: regUdid || undefined,
+        bundle: regWda?.bundleId || undefined,
+      });
+      if (!res.ok) {
+        setRegPhase('probed');
+        setErrorMsg(res.message || '发起无线连接失败');
+        return;
+      }
+      setWifiConnectionId(res.connectionId || null);
+      setWifiPhase('connecting');
+    } catch (err: any) {
+      setRegPhase('probed');
       setErrorMsg(err?.message || '发起无线连接失败');
     }
   };
@@ -596,6 +704,32 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
                         </div>
                         <div className="text-xs text-zinc-500 mt-0.5">
                           你已在 Mac + Xcode 里跑起 WebDriverAgent，直接填 <code className="font-mono">IP:8100</code> 接入。
+                        </div>
+                      </div>
+                    </div>
+                    <ArrowRight className="w-4 h-4 text-zinc-400 group-hover:text-zinc-950 shrink-0" />
+                  </div>
+                </button>
+
+                <button
+                  onClick={() => handleChooseMethod('iosregister')}
+                  className="sm:col-span-2 text-left p-4 rounded-lg border border-zinc-200 hover:border-zinc-950 bg-white transition-colors group"
+                >
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-md bg-zinc-100 border border-zinc-200 text-zinc-800 flex items-center justify-center">
+                        <Upload className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <div className="text-sm font-semibold text-zinc-950 flex items-center gap-2">
+                          注册新 iPhone
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-100 border border-zinc-300 text-zinc-700">
+                            新设备
+                          </span>
+                        </div>
+                        <div className="text-xs text-zinc-500 mt-0.5">
+                          传一个 <code className="font-mono">&lt;UDID&gt;.plist</code> 配对记录，
+                          平台自动认设备、认出 WDA 与签名并接管它。
                         </div>
                       </div>
                     </div>
@@ -948,6 +1082,166 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
                       className="w-full py-2.5 rounded-md bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 disabled:opacity-50 inline-flex items-center justify-center gap-2"
                     >
                       建立无线连接
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* 2G: 注册新 iPhone */}
+              {method === 'iosregister' && (
+                <div className="space-y-4">
+                  {/* ① 上传配对记录 */}
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700 mb-1">
+                      ① 配对记录文件（<code className="font-mono">&lt;UDID&gt;.plist</code>）
+                    </label>
+                    {regPhase === 'registered' || regPhase === 'probing' || regPhase === 'probed' || regPhase === 'connecting' ? (
+                      <div className="p-3 rounded-lg border border-zinc-950 bg-zinc-50 flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-zinc-950 font-mono truncate">
+                            {regFileName}
+                          </div>
+                          <div className="text-[11px] text-zinc-500 mt-0.5 font-mono">UDID {regUdid}</div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRegPhase('idle');
+                            setRegUdid('');
+                            setRegWarnings([]);
+                          }}
+                          className="p-1.5 rounded border border-zinc-300 bg-white text-zinc-500 hover:border-zinc-950 hover:text-zinc-950 shrink-0"
+                          title="换一个文件"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <label
+                        className="block py-6 rounded-lg border border-dashed border-zinc-300 hover:border-zinc-950 text-center cursor-pointer transition-colors"
+                        onDragOver={(e) => e.preventDefault()}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          const f = e.dataTransfer.files?.[0];
+                          if (f) handleRegFile(f);
+                        }}
+                      >
+                        <Upload className="w-5 h-5 mx-auto text-zinc-400" />
+                        <div className="text-xs font-medium text-zinc-700 mt-2">
+                          点击选择，或把文件拖到这里
+                        </div>
+                        <div className="text-[11px] text-zinc-400 mt-1 font-mono">
+                          例：00008020-001C181811A3002E.plist
+                        </div>
+                        <input
+                          type="file"
+                          accept=".plist"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) handleRegFile(f);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                    )}
+                    {regWarnings.length > 0 && (
+                      <div className="mt-2 space-y-1">
+                        {regWarnings.map((w, i) => (
+                          <div
+                            key={i}
+                            className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5 leading-relaxed"
+                          >
+                            {w}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* ② 填 IP + 探测 */}
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700 mb-1">
+                      ② iPhone 的 Wi-Fi IP
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        value={regHost}
+                        onChange={(e) => setRegHost(e.target.value)}
+                        placeholder="例如 192.168.3.40"
+                        className="flex-1 px-3 py-2 text-xs font-mono border border-zinc-300 rounded-md focus:outline-none focus:border-zinc-950"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleRegProbe}
+                        disabled={!regUdid || !regHost.trim() || regPhase === 'probing'}
+                        className="px-3 py-2 rounded-md border border-zinc-950 text-xs font-medium text-zinc-950 hover:bg-zinc-950 hover:text-white disabled:opacity-40 shrink-0 inline-flex items-center gap-1.5"
+                      >
+                        {regPhase === 'probing' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Search className="w-3.5 h-3.5" />
+                        )}
+                        探测
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 探测结果 */}
+                  {regDevice && (
+                    <div className="p-3.5 rounded-lg border border-zinc-200 bg-zinc-50 space-y-2.5">
+                      <div className="flex items-center gap-2">
+                        <CheckCircle2 className="w-4 h-4 text-zinc-950 shrink-0" />
+                        <span className="text-xs font-semibold text-zinc-950">
+                          {regDevice.name || 'iPhone'}
+                          {regDevice.iosVersion ? ` · iOS ${regDevice.iosVersion}` : ''}
+                        </span>
+                      </div>
+
+                      {regWda ? (
+                        <div className="text-[11px] font-mono text-zinc-600 space-y-1">
+                          <div>
+                            <span className="text-zinc-400">WDA 包名　</span>
+                            {regWda.bundleId}
+                          </div>
+                          {regWda.signerIdentity && (
+                            <div>
+                              <span className="text-zinc-400">签名身份　</span>
+                              {regWda.signerIdentity}
+                            </div>
+                          )}
+                          {regWda.teamId && (
+                            <div>
+                              <span className="text-zinc-400">开发团队　</span>
+                              {regWda.teamId}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5 leading-relaxed">
+                          设备上没有找到 WebDriverAgent —— 需要先装一个（Xcode
+                          <code className="font-mono"> Product &gt; Test</code> 或 appium
+                          <code className="font-mono"> download-wda</code>）。
+                          没有 WDA 就无法跑自动化，但可以先连上看画面。
+                        </div>
+                      )}
+
+                      {regOtherApps.length > 0 && (
+                        <div className="text-[11px] text-zinc-400 font-mono">
+                          其他签名：{regOtherApps.map((a) => a.bundleId).join('、')}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* ③ 连接 */}
+                  {regPhase === 'probed' && (
+                    <button
+                      type="button"
+                      onClick={handleRegConnect}
+                      className="w-full py-2.5 rounded-md bg-zinc-950 text-white text-xs font-semibold hover:bg-zinc-800 inline-flex items-center justify-center gap-2"
+                    >
+                      注册并连接
                     </button>
                   )}
                 </div>
