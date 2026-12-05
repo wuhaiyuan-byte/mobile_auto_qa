@@ -19,10 +19,19 @@ const adb = require('./adb');
 const iosWda = require('./iosWda');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
 const { runNativeLiveTest, normalizeChatEndpoint, postJsonIpv4 } = require('./visionRunner');
-const { isScrcpyAvailable, subscribeScrcpyH264, attachScrcpyWebSocket, cleanupAllScrcpy } = require('./scrcpyStream');
+const scrcpyStream = require('./scrcpyStream');
+const { isScrcpyAvailable, subscribeScrcpyH264, attachScrcpyWebSocket, cleanupAllScrcpy } = scrcpyStream;
+const { buildEnvObject: buildMidsceneEnv } = require('./midsceneEnv');
 
 // Global stability guards: never let EPIPE or unexpected async rejections crash the server
 process.on('uncaughtException', (err) => {
+  // 端口被占用等「致命启动错误」必须退出，否则进程会假活、
+  // 反复重启时越积越多（历史上有过 18 个僵尸实例互相抢端口）。
+  const code = err && err.code;
+  if (code === 'EADDRINUSE' || code === 'EACCES' || code === 'EADDRNOTAVAIL') {
+    console.error('[AutoQA Fatal] 无法监听端口，直接退出:', err && err.message ? err.message : err);
+    process.exit(1);
+  }
   console.error('[AutoQA UncaughtException]', err && err.stack ? err.stack : err);
 });
 process.on('unhandledRejection', (reason) => {
@@ -98,71 +107,18 @@ function buildEnvLines(modelConfig) {
   return lines.join('\n');
 }
 
-function normalizeBaseUrlForMidscene(baseUrl) {
-  const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
-  if (!clean) return '';
-  if (/\/chat\/completions$/i.test(clean)) return clean.replace(/\/chat\/completions$/i, '');
-  if (/\/(v1|v1beta\/openai|compatible-mode\/v1)$/i.test(clean)) return clean;
-  return `${clean}/v1`;
-}
-
-function buildProxyBaseUrl(realBaseUrl) {
-  const normalized = normalizeBaseUrlForMidscene(realBaseUrl);
-  if (!normalized) return '';
-  const encoded = Buffer.from(normalized, 'utf8').toString('base64url');
-  return `http://127.0.0.1:${PORT}/api/llm-proxy/${encoded}`;
-}
-
-function buildEnvObject(modelConfig) {
-  const env = { ...process.env };
-  const d = modelConfig.defaultModel || {};
-  if (d.baseUrl) env.MIDSCENE_MODEL_BASE_URL = buildProxyBaseUrl(d.baseUrl);
-  if (d.apiKey) env.MIDSCENE_MODEL_API_KEY = d.apiKey;
-  if (d.modelName) env.MIDSCENE_MODEL_NAME = d.modelName;
-  if (d.family) env.MIDSCENE_MODEL_FAMILY = d.family;
-
-  if (modelConfig.insight?.enabled) {
-    const i = modelConfig.insight;
-    env.MIDSCENE_INSIGHT_MODEL_BASE_URL = buildProxyBaseUrl(i.baseUrl || d.baseUrl || '');
-    env.MIDSCENE_INSIGHT_MODEL_API_KEY = i.apiKey || d.apiKey || '';
-    env.MIDSCENE_INSIGHT_MODEL_NAME = i.modelName || d.modelName || '';
-    env.MIDSCENE_INSIGHT_MODEL_FAMILY = i.family || 'openai';
-  }
-
-  if (modelConfig.locate?.enabled) {
-    const l = modelConfig.locate;
-    env.MIDSCENE_LOCATE_MODEL_BASE_URL = buildProxyBaseUrl(l.baseUrl || '');
-    env.MIDSCENE_LOCATE_MODEL_API_KEY = l.apiKey || '';
-    env.MIDSCENE_LOCATE_MODEL_NAME = l.modelName || '';
-    env.MIDSCENE_LOCATE_MODEL_FAMILY = l.family || 'qwen3-vl';
-  }
-
-  if (modelConfig.options?.debugAiProfile) {
-    env.MIDSCENE_DEBUG_AI_PROFILE = '1';
-  }
-  if (modelConfig.options?.httpsProxy) {
-    env.HTTPS_PROXY = modelConfig.options.httpsProxy;
-    env.HTTP_PROXY = modelConfig.options.httpsProxy;
-  }
-
-  // Force IPv4-first DNS resolution inside Node 22 Midscene subprocess
-  env.NODE_OPTIONS = `${env.NODE_OPTIONS ? env.NODE_OPTIONS + ' ' : ''}--dns-result-order=ipv4first`;
-
-  const node22Bin = path.join(__dirname, '..', '.runtime', 'node22', 'bin');
-  const pathParts = [];
-  if (fs.existsSync(node22Bin)) pathParts.push(node22Bin);
-  if (adb.ADB_BIN && adb.ADB_BIN !== 'adb') {
-    env.MIDSCENE_ADB_PATH = adb.ADB_BIN;
-    pathParts.push(path.dirname(adb.ADB_BIN));
-  }
-  if (pathParts.length) {
-    env.PATH = `${pathParts.join(':')}:${env.PATH || ''}`;
-  }
-  return env;
-}
 
 const DEFAULT_AI_ACTION_CONTEXT =
   '测试微信小程序过程中，如果出现广告弹窗、新人礼包、领券遮罩、隐私协议、定位或通知授权弹窗，请先点击关闭（× / 暂不 / 取消 / 以后再说 / 允许）处理弹窗，再继续执行原定步骤。';
+
+/** Midscene 子进程环境（与本地 A/B 测试共用 midsceneEnv.js，保证行为一致） */
+function buildEnvObject(modelConfig) {
+  return buildMidsceneEnv(modelConfig, {
+    port: PORT,
+    adbBin: adb.ADB_BIN,
+    node22Bin: path.join(__dirname, '..', '.runtime', 'node22', 'bin'),
+  });
+}
 
 function buildMidsceneYaml(suite, deviceSerial, modelConfig, options = {}) {
   const includeDevice = options.includeDevice !== false;
@@ -383,6 +339,31 @@ app.get('/api/system/status', async (_req, res) => {
 });
 
 // ==================== DEVICES ====================
+/**
+ * 把同一台物理设备的多个 serial 别名（ip:port / mDNS 实例名）归一到同一个 key。
+ * Android 的 mDNS 会把同一台手机暴露两次，如果预热和取图用了不同别名，
+ * 就会各自建一套 scrcpy 会话（浪费带宽 + 缓存对不上）。
+ */
+function resolveCanonicalSerial(serial) {
+  const s = String(serial || '');
+  if (!s) return s;
+  try {
+    const devices = readStore().savedDevices || [];
+    const direct = devices.find((d) => d.serial === s);
+    if (direct) return direct.serial;
+    const ipPort = s.match(/^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/);
+    if (ipPort) {
+      const byIp = devices.find((d) => d.ip === ipPort[1] && d.serial !== s);
+      if (byIp) return byIp.serial;
+    }
+    const byInstance = devices.find(
+      (d) => d.mdnsInstance && (s === d.mdnsInstance || s.startsWith(`${d.mdnsInstance}.`))
+    );
+    if (byInstance) return byInstance.serial;
+  } catch {}
+  return s;
+}
+
 app.get('/api/devices', async (_req, res) => {
   const store = readStore();
   const adbInfo = await adb.checkAdbInstalled();
@@ -496,6 +477,15 @@ app.get('/api/devices', async (_req, res) => {
     }
   }
   if (storeDirty) writeStore(store);
+
+  // 预热 scrcpy 转码器：设备在线就先把会话拉起来（建会话约 1.5s），
+  // 这样用户点开设备页时 /screenshot?fast=1 已经是热的（毫秒级），
+  // 而不是退化成 1.4s/2.7MB 的 adb screencap。
+  // 注意用 dedupedLive（偏好 ip:port 形式），和前端请求用的 serial 保持一致。
+  for (const d of dedupedLive) {
+    if (d.state !== 'device' || d.mode !== 'wifi') continue;
+    scrcpyStream.ensureJpegTranscoder(d.serial);
+  }
 
   const saved = await Promise.all(
     (store.savedDevices || []).map(async (d) => {
@@ -1206,6 +1196,9 @@ setInterval(async () => {
       if (cfg?.keepAlive) {
         adb.pingHeartbeat(d.serial).catch(() => {});
       }
+      // 预热 scrcpy 转码器：建会话要 ~1.5s，提前拉起来，
+      // /screenshot?fast=1 才能稳定在毫秒级（否则会退化成 1.4s 的 adb screencap）。
+      scrcpyStream.ensureJpegTranscoder(d.serial);
     }
 
     // 掉线设备自动重连：这类机器的无线调试会自己断（息屏后被系统关闭 / 端口重置），
@@ -1497,46 +1490,30 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
     }
   };
 
-  // Primary ultra-low-latency pipeline: shared scrcpy-server v3.1 (zero MediaCodec lag, no 180s limit, 4ms warm switch)
+  // Primary ultra-low-latency pipeline: 复用「每设备常驻」的 H.264 -> JPEG 转码器。
+  // 好处：多个预览窗口不再各起一个 ffmpeg；/screenshot?fast=1 也能立刻拿到同一份缓存帧。
   const startScrcpyMjpeg = () => {
     if (closed) return;
     stopProcs();
     try {
-      const ff = spawnMjpegFfmpeg();
-      ffProc = ff;
-      let scrcpyFailed = false;
-
-      unsubscribeScrcpy = subscribeScrcpyH264(
-        serial,
-        { maxSize: scrcpyMaxSize, maxFps: streamFps, bitrate },
-        {
-          onData: (h264Chunk) => {
-            if (closed || !ffProc || ffProc.stdin.destroyed || !ffProc.stdin.writable) return;
-            try {
-              ffProc.stdin.write(h264Chunk);
-            } catch {}
-          },
-          onError: () => {
-            scrcpyFailed = true;
-            if (!closed) startLegacyScreenrecord();
-          },
-          onClose: () => {
-            if (!closed && !scrcpyFailed) {
-              stopProcs();
-              restartTimer = setTimeout(startScrcpyMjpeg, 400);
-            }
-          },
-          isBackpressured: () =>
-            Boolean(res.writableNeedDrain || ffProc?.stdin?.writableNeedDrain),
-        }
+      unsubscribeScrcpy = scrcpyStream.subscribeJpegFrames(
+        resolveCanonicalSerial(serial),
+        (frame) => {
+          if (closed || res.writableEnded) return;
+          lastJpegCache.set(serial, { buffer: Buffer.from(frame), ts: Date.now() });
+          if (res.writableNeedDrain) return;
+          try {
+            res.write(
+              `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`
+            );
+            res.write(frame);
+            res.write('\r\n');
+          } catch {
+            cleanup();
+          }
+        },
+        { maxSize: scrcpyMaxSize, maxFps: streamFps, bitrate }
       );
-
-      ff.on('close', () => {
-        if (!closed && !scrcpyFailed) {
-          stopProcs();
-          restartTimer = setTimeout(startScrcpyMjpeg, 400);
-        }
-      });
     } catch {
       startLegacyScreenrecord();
     }
@@ -1564,6 +1541,15 @@ app.get('/api/devices/:serial/screenshot', async (req, res) => {
       res.setHeader('Content-Type', 'image/jpeg');
       res.setHeader('Cache-Control', 'no-store');
       return res.send(cached.buffer);
+    }
+    // 缓存冷了：走常驻 scrcpy 转码器等第一帧（~100-700ms），
+    // 而不是直接退化到 adb exec-out screencap（Wi-Fi 下实测 1.4s/帧、2.7MB/帧）。
+    const fast = await scrcpyStream.getFastJpeg(resolveCanonicalSerial(serial), { timeoutMs: 700 });
+    if (fast && fast.buffer && fast.buffer.length > 0) {
+      lastJpegCache.set(serial, { buffer: fast.buffer, ts: fast.ts });
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'no-store');
+      return res.send(fast.buffer);
     }
   }
   if (iosWda.isIosSerial(serial)) {

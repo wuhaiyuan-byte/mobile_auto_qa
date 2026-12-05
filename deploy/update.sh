@@ -72,6 +72,15 @@ npm install --no-audit --no-fund --registry="${NPM_REGISTRY}"
 npm --prefix client install --no-audit --no-fund --registry="${NPM_REGISTRY}"
 npm run build
 
+# 4.5 重新打补丁：开启 Midscene 内置的 scrcpy 截图通道。
+#     @midscene/android 升级后补丁会失效，这里每次更新都自动重新应用。
+#     不打这个补丁的话，Midscene 每张截图都走 adb exec-out screencap
+#     （Wi-Fi ADB 实测 1.4s/帧、2.7MB/帧），测试会非常慢。
+echo "[4.5/5] 应用 Midscene scrcpy 截图通道补丁..."
+if [ -f "${APP_DIR}/deploy/patch-midscene-scrcpy.js" ]; then
+  node "${APP_DIR}/deploy/patch-midscene-scrcpy.js" || echo "⚠️ scrcpy 补丁未应用成功（不影响运行，但取屏会变慢）"
+fi
+
 # 5. 重启服务并做健康检查
 echo "[5/5] 重启服务并检查状态..."
 if command -v systemctl >/dev/null 2>&1 && [ -f /etc/systemd/system/autoqa.service ]; then
