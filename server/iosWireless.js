@@ -406,10 +406,13 @@ function listConnections() {
 /**
  * 找出某台设备已有的连接。
  *
- * iOS 的 CoreDeviceProxy 是**独占**的 —— 同一台设备同时只能有一条隧道。
- * 所以重建隧道前必须先把旧的那条拆掉，否则：
+ * 限制是**每台设备一条**：同一台 iOS 设备的 CoreDeviceProxy 是独占的，
+ * 重建隧道前必须先把旧的那条拆掉，否则：
  *   - 隧道越积越多（每重连一次多一条）
  *   - 新旧隧道互相踩，记录里的地址指向一条已经死掉的隧道
+ *
+ * ⚠ 注意：**不同设备之间是可以同时连的**（实测 iPhone + iPad 两条隧道并存、
+ * 各自独立前缀、互不影响）。不要把限制理解成「全局只能一条」。
  */
 function findByUdid(udid) {
   if (!udid) return null;
@@ -446,7 +449,7 @@ function findByWdaHost(host) {
  *
  * 隧道是 wifi.sh 拉起的独立进程 —— 服务重启（systemd restart）不会带走它，
  * 结果就是：平台内存里没有这条隧道，但设备侧还占着 CoreDeviceProxy，
- * 这时候再连一次就会撞车（iOS 的 CoreDeviceProxy 是独占的）。
+ * 这时候再连同一台设备就会撞车（每台设备只能有一条隧道）。
  */
 async function cleanupOrphanTunnels() {
   const killed = [];
@@ -511,7 +514,7 @@ async function ensureConnection({ udid, host, bundle }) {
     return { ok: false, reason: 'suppressed', connection: existing || null };
   }
 
-  // 先拆旧的（iOS 的 CoreDeviceProxy 是独占的）
+  // 先拆这台设备的旧隧道（每台设备只能有一条）
   await stopByUdid(udid);
 
   const conn = new WirelessConnection({ host, udid, bundle });

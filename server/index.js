@@ -627,7 +627,7 @@ app.post('/api/devices/reconnect', async (req, res) => {
       });
     }
     // 重建隧道前先拆掉这台设备的旧隧道 ——
-    // iOS 的 CoreDeviceProxy 是独占的，同一台设备只能有一条隧道。
+    // 每台 iOS 设备只能有一条隧道（不同设备之间可以并存）。
     // 不拆的话隧道会越积越多，新旧互相踩，记录里的地址会指向一条死隧道。
     const stale = await iosWireless.stopByUdid(pairing.udid);
     if (stale) {
@@ -1089,7 +1089,7 @@ app.post('/api/ios/wireless/connect', async (req, res) => {
     });
   }
 
-  // 同一台设备只保留一条隧道（iOS 的 CoreDeviceProxy 是独占的）。
+  // 同一台设备只保留一条隧道（不同设备之间可以并存、互不影响）。
   // ⚠ 顺序很重要：**先拆旧的，再建新的**。
   // 反过来的话，stopByUdid 里的 findByUdid 会先找到刚放进表的这条新连接，
   // 把它当成「旧的」停掉 —— 结果就是每次新增设备都连不上。
@@ -3694,7 +3694,7 @@ server.on('upgrade', (req, socket, head) => {
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`[AutoQA Server] running at http://localhost:${PORT} (scrcpy: ${isScrcpyAvailable() ? 'ready' : 'unavailable'})`);
   // 清理上一次服务遗留的无线隧道 —— 否则设备侧的 CoreDeviceProxy 还被占着，
-  // 新的连接会撞车（iOS 的 CoreDeviceProxy 是独占的）
+  // 新的连接会撞车（每台设备只能有一条隧道）
   iosWireless.cleanupOrphanTunnels().catch(() => {});
   // 自动重连：iPhone 息屏会关掉无线连接，隧道随之断掉
   iosAutoReconnect.start();
