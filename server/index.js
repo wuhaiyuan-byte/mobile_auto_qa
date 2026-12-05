@@ -1907,6 +1907,13 @@ const BLANK_FRAME_STD = 25;
  */
 const SLOW_LOAD_THRESHOLD_MS = 2000;
 
+/**
+ * 语义整理：单批步数与超时。
+ * 之前是「一次性整理全部步骤 + 45s 超时」，遇到思考量大的模型 + 几十个步骤必然超时。
+ */
+const SEMANTIC_BATCH_SIZE = 20;
+const SEMANTIC_TIMEOUT_MS = 180000;
+
 let ffmpegBinary = null;
 let ffmpegResolved = false;
 
@@ -2424,39 +2431,63 @@ app.post('/api/midscene-reports/:filename/semantics', async (req, res) => {
   }));
 
   try {
-    const response = await postJsonIpv4(
-      normalizeChatEndpoint(model.baseUrl),
-      { Authorization: `Bearer ${model.apiKey}` },
-      {
-        model: model.modelName,
-        enable_thinking: false,
-        temperature: 0.1,
-        max_tokens: Math.min(16384, Math.max(8192, payload.length * 300)),
-        messages: [
-          { role: 'system', content: SEMANTIC_SYSTEM_PROMPT },
-          {
-            role: 'user',
-            content: `请批量整理以下 ${payload.length} 个真实执行步骤的业务语义。\n${JSON.stringify(payload)}`,
-          },
-        ],
-      },
-      45000
-    );
-    const data = JSON.parse(response.text);
-    const message = data?.choices?.[0]?.message || {};
-    // 有些模型会把答案放在 reasoning_content 里（content 为空）
-    const content = message.content || message.reasoning_content || '';
-    const modelItems = extractJsonArray(content);
-    const byIndex = new Map();
-    for (const item of modelItems) {
-      if (!Number.isInteger(item?.index)) continue;
-      byIndex.set(item.index, {
-        index: item.index,
-        title: String(item.title || '').trim(),
-        description: String(item.description || '').trim(),
-        result: String(item.result || '').trim(),
-      });
+    // 分批整理：一次输出几十条 JSON 会让慢思考模型超时（实测 58 步一次调用必超 45s），
+    // 拆成小批后每批都快，整体也更稳。
+    const batches = [];
+    for (let i = 0; i < payload.length; i += SEMANTIC_BATCH_SIZE) {
+      batches.push(payload.slice(i, i + SEMANTIC_BATCH_SIZE));
     }
+
+    const byIndex = new Map();
+    const batchErrors = [];
+    for (let b = 0; b < batches.length; b += 1) {
+      const batch = batches[b];
+      try {
+        const response = await postJsonIpv4(
+          normalizeChatEndpoint(model.baseUrl),
+          { Authorization: `Bearer ${model.apiKey}` },
+          {
+            model: model.modelName,
+            enable_thinking: false,
+            temperature: 0.1,
+            // 说明：这里限制的是**输出**预算（max_tokens），不是上下文。
+            // 模型上下文有 1M，我们的输入只用几千 token，从来不是瓶颈；
+            // 真正的约束是「思考 token + JSON」——MiniMax 光思考就 4~6k，
+            // 预算给小了 JSON 会被截断（finish_reason=length → 解析失败）。
+            max_tokens: Math.min(65536, Math.max(24576, batch.length * 800)),
+            messages: [
+              { role: 'system', content: SEMANTIC_SYSTEM_PROMPT },
+              {
+                role: 'user',
+                content: `请批量整理以下 ${batch.length} 个真实执行步骤的业务语义。\n${JSON.stringify(batch)}`,
+              },
+            ],
+          },
+          SEMANTIC_TIMEOUT_MS
+        );
+        const data = JSON.parse(response.text);
+        const message = data?.choices?.[0]?.message || {};
+        // 有些模型会把答案放在 reasoning_content 里（content 为空）
+        const content = message.content || message.reasoning_content || '';
+        for (const item of extractJsonArray(content)) {
+          if (!Number.isInteger(item?.index)) continue;
+          byIndex.set(item.index, {
+            index: item.index,
+            title: String(item.title || '').trim(),
+            description: String(item.description || '').trim(),
+            result: String(item.result || '').trim(),
+          });
+        }
+      } catch (error) {
+        // 单批失败不影响其它批：保留已整理出来的部分，并如实上报失败的批
+        batchErrors.push(`第 ${b + 1}/${batches.length} 批失败：${error.message}`);
+      }
+    }
+
+    if (!byIndex.size && batchErrors.length) {
+      return res.status(502).json({ error: `动作语意整理失败: ${batchErrors[0]}` });
+    }
+
     const summaries = steps.map((step) => ({
       index: step.index,
       title: byIndex.get(step.index)?.title || '',
@@ -2465,6 +2496,14 @@ app.post('/api/midscene-reports/:filename/semantics', async (req, res) => {
     }));
     const saved = { updatedAt: new Date().toISOString(), steps: summaries };
     saveReportSemantics(parsed.filename, saved);
+    if (batchErrors.length) {
+      return res.json({
+        summaries,
+        updatedAt: saved.updatedAt,
+        partial: true,
+        warning: `部分步骤未整理成功（${batchErrors.join('；')}）`,
+      });
+    }
     return res.json({ summaries, updatedAt: saved.updatedAt });
   } catch (error) {
     return res.status(502).json({ error: `动作语意整理失败: ${error.message}` });
@@ -2528,7 +2567,7 @@ async function planBlindTest({ run, theme, depth, observations, modelConfig }) {
           { role: 'user', content: prompt },
         ],
       },
-      60000
+      120000
     );
     const data = JSON.parse(resp.text);
     const message = data?.choices?.[0]?.message || {};

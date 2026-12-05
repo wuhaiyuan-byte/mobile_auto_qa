@@ -240,7 +240,13 @@ export const api = {
     request<ReportFlow>(`/api/midscene-reports/${encodeURIComponent(filename)}/flow`),
 
   getReportSemantics: (filename: string, force = false) =>
-    request<{ summaries: ReportSemanticSummary[]; updatedAt?: string; error?: string }>(
+    request<{
+      summaries: ReportSemanticSummary[];
+      updatedAt?: string;
+      error?: string;
+      partial?: boolean;
+      warning?: string;
+    }>(
       `/api/midscene-reports/${encodeURIComponent(filename)}/semantics${force ? '?force=1' : ''}`,
       { method: 'POST' },
       60000

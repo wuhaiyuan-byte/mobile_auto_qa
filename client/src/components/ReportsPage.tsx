@@ -122,6 +122,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
         setSemanticError(result.error);
         return;
       }
+      setSemanticError(result?.warning || null);
       const flow = await api.getReportFlow(decodeURIComponent(filename));
       setReportFlow(flow);
     } catch (error) {
