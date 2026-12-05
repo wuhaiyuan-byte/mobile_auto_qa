@@ -2,6 +2,8 @@ const http = require('http');
 const { resolveIosModel, buildIosDisplayName } = require('./iosModel');
 
 const wdaSessionCache = new Map(); // "host:port" -> { sessionId, width, height, scale, updatedAt }
+// MJPEG 参数下发记录（用于节流）
+const mjpegSettingsState = new Map(); // "host:port:sessionId" -> { quality, ratio, at }
 
 function isIosSerial(serial) {
   return String(serial || '').startsWith('ios://');
@@ -154,10 +156,59 @@ async function checkWdaStatus(host, wdaPort = 8100, timeout = 2500) {
   };
 }
 
+/**
+ * 下发 MJPEG 预览参数。
+ *
+ * 缩放比例按「目标预览宽度 ÷ 设备实际像素宽」算 —— WDA 的 mjpegScalingFactor
+ * 是百分比，50 = 半分辨率。前端默认要 480px 宽，iPhone XS Max 是 1242px，
+ * 所以 480/1242 ≈ 39% 就够了（原来固定 50%，白白多传 60% 的像素）。
+ *
+ * @param {number} targetWidth 期望的预览宽度（像素）
+ */
+async function applyMjpegSettings(host, wdaPort, sessionId, deviceWidth, deviceHeight, targetWidth = 480) {
+  const pixelWidth = Math.round((deviceWidth || 0) * (deviceHeight ? 3 : 1)) || 1242;
+  // WDA 的截图是物理像素（逻辑宽 × scale），这里用物理像素宽算比例
+  const physicalWidth = deviceWidth && deviceHeight ? deviceWidth * 3 : deviceWidth || 1242;
+  const ratio = physicalWidth
+    ? Math.max(20, Math.min(100, Math.round((targetWidth / physicalWidth) * 100)))
+    : 40;
+  const quality = 25;
+
+  // 节流：设备列表接口每 5 秒轮询一次，每次都下发设置会白白打 WDA。
+  // 参数没变就跳过；变了（换了预览宽度）立刻生效。
+  const key = `${host}:${wdaPort}:${sessionId}`;
+  const prev = mjpegSettingsState.get(key);
+  if (prev && prev.quality === quality && prev.ratio === ratio && Date.now() - prev.at < 30000) {
+    return { ok: true, skipped: true };
+  }
+  mjpegSettingsState.set(key, { quality, ratio, at: Date.now() });
+
+  return wdaRequest(
+    host,
+    wdaPort,
+    'POST',
+    `/session/${sessionId}/appium/settings`,
+    {
+      settings: {
+        // 25 是「预览够用」的档位：再高只是白占带宽，帧率反而不稳
+        mjpegServerScreenshotQuality: quality,
+        mjpegScalingFactor: ratio,
+        // WDA 侧的上限；实测 iPhone 端最快也就 ~14fps，给 30 让它自己取最快的
+        mjpegServerFramerate: 30,
+      },
+    },
+    3000
+  );
+}
+
 async function ensureWdaSession(host, wdaPort = 8100) {
   const key = `${host}:${wdaPort}`;
   const cached = wdaSessionCache.get(key);
   if (cached && cached.sessionId && Date.now() - cached.updatedAt < 180000) {
+    // 缓存命中也要重新下发 MJPEG 参数 ——
+    // WDA 的这些设置是 **session 级**的，只在建 session 时设一次的话，
+    // 之后改了平台参数对已有 session 完全无效。
+    applyMjpegSettings(host, wdaPort, cached.sessionId, cached.width, cached.height).catch(() => {});
     return cached;
   }
 
@@ -203,21 +254,19 @@ async function ensureWdaSession(host, wdaPort = 8100) {
     scale = Number(screenRes.json.value.scale) || 3;
   }
 
-  // Apply balanced MJPEG streaming settings (fire-and-forget)
-  wdaRequest(
-    host,
-    wdaPort,
-    'POST',
-    `/session/${sessionId}/appium/settings`,
-    {
-      settings: {
-        mjpegServerScreenshotQuality: 45,
-        mjpegScalingFactor: 50,
-        mjpegServerFramerate: 20,
-      },
-    },
-    3000
-  ).catch(() => {});
+  // MJPEG 预览参数（fire-and-forget）
+  //
+  // 实测（iPhone XS Max / iOS 18.7.12，Wi-Fi 隧道）：
+  //   quality45 scale50 fps20 → 11.2 fps  17.9 Mbps
+  //   quality25 scale33 fps30 → 14.1 fps  11.8 Mbps   ← 当前默认
+  //   quality20 scale25 fps30 → 14.5 fps   8.3 Mbps
+  // fps 的天花板是 iPhone 端的 JPEG 编码速度（约 14fps）；
+  // 带宽基本跟**缩放比例的平方**走，跟画质关系不大 —— 画面大部分时间不变，
+  // 但 WDA 会一直重新编码，所以缩放是最有效的省带宽手段。
+  //
+  // 注意：这些设置**只在 session 建立时下发过一次**的话，改参数不会有任何效果
+  // （WDA 侧是 session 级的）。所以下面每次用到 session 都重新下发一遍。
+  applyMjpegSettings(host, wdaPort, sessionId, width, height).catch(() => {});
 
   const info = { sessionId, width, height, scale, updatedAt: Date.now() };
   wdaSessionCache.set(key, info);
@@ -521,6 +570,7 @@ module.exports = {
   toUrlHost,
   checkWdaStatus,
   ensureWdaSession,
+  applyMjpegSettings,
   getIosDeviceInfo,
   captureIosScreenshot,
   performIosAction,

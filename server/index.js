@@ -1875,6 +1875,19 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
     const savedIos = (store.savedDevices || []).find((d) => d.serial === serial);
     const mjpegPort = Number(savedIos?.mjpegPort) || 9100;
 
+    // 按前端请求的预览宽度下发 WDA 的 MJPEG 缩放比例 ——
+    // 前端要 480px 就给 480px 对应的缩放，别默认传半分辨率（白白多传一倍像素）。
+    // WDA 的 MJPEG 参数是 session 级的，所以每次建流都要重新下发。
+    const reqWidth = Math.max(240, Math.min(1280, Number(req.query.w) || 480));
+    (async () => {
+      try {
+        const sess = await iosWda.ensureWdaSession(host, wdaPort);
+        await iosWda.applyMjpegSettings(host, wdaPort, sess.sessionId, sess.width, sess.height, reqWidth);
+      } catch {
+        /* 参数没下发成功也不影响流本身 */
+      }
+    })();
+
     res.writeHead(200, {
       'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
       'Cache-Control': 'no-cache, no-store, must-revalidate',
