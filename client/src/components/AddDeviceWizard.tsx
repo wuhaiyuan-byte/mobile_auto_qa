@@ -70,6 +70,14 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
     teamId: string;
   } | null>(null);
   const [regOtherApps, setRegOtherApps] = useState<{ bundleId: string; signerIdentity: string }[]>([]);
+  // 「怎么拿到配对记录」的提示（命令按本机真实路径拼）
+  const [regHint, setRegHint] = useState<{
+    hasPmd: boolean;
+    pairCommand: string;
+    pairRecordDir: string;
+    dumpCommand: string;
+    hasDumpScript: boolean;
+  } | null>(null);
 
   // 建隧道期间的连接状态（注册流程用）
   const [connId, setConnId] = useState<string | null>(null);
@@ -130,6 +138,23 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
     }, 1000);
     return () => clearInterval(timer);
   }, [open, step, method, qrSessionId]);
+
+  // 进入注册面板时拉一次「怎么拿到配对记录」的提示
+  useEffect(() => {
+    if (!open || step !== 2 || method !== 'iosregister') return;
+    let cancelled = false;
+    api
+      .iosRegisterHint()
+      .then((res) => {
+        if (!cancelled) setRegHint(res);
+      })
+      .catch(() => {
+        if (!cancelled) setRegHint(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, step, method]);
 
   // 无线连接进度轮询（建隧道 30~90s，必须给用户实时反馈）
   useEffect(() => {
@@ -910,6 +935,47 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
                             {w}
                           </div>
                         ))}
+                      </div>
+                    )}
+
+                    {/* 还没有配对记录？给出拿文件的命令（按本机真实路径拼） */}
+                    {regPhase === 'idle' && regHint && (
+                      <div className="mt-3 rounded-lg border border-zinc-200 bg-zinc-50 p-3 space-y-2.5">
+                        <div className="text-xs font-semibold text-zinc-950">还没有配对记录？</div>
+
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] text-zinc-600 leading-relaxed">
+                            <span className="font-medium text-zinc-800">① 插一次 USB 配对</span>
+                            （不需要 Mac，配对一次就永久无线）
+                          </div>
+                          <div className="px-2.5 py-1.5 rounded bg-zinc-900 text-zinc-100 font-mono text-[11px] overflow-x-auto whitespace-pre">
+                            {regHint.pairCommand}
+                          </div>
+                          <div className="text-[11px] text-zinc-500 leading-relaxed">
+                            手机上点「信任此电脑」并输入锁屏密码。配对记录会存到{' '}
+                            <code className="font-mono text-zinc-700">{regHint.pairRecordDir}</code>
+                            ，文件名就是 UDID。
+                          </div>
+                        </div>
+
+                        {regHint.hasDumpScript && (
+                          <div className="space-y-1.5 pt-2 border-t border-zinc-200">
+                            <div className="text-[11px] text-zinc-600 leading-relaxed">
+                              <span className="font-medium text-zinc-800">② 从已信任的 Mac 导出</span>
+                              （配对记录跟机器无关，复制到任何主机都能用）
+                            </div>
+                            <div className="px-2.5 py-1.5 rounded bg-zinc-900 text-zinc-100 font-mono text-[11px] overflow-x-auto whitespace-pre">
+                              {regHint.dumpCommand}
+                            </div>
+                          </div>
+                        )}
+
+                        {!regHint.hasPmd && (
+                          <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5 leading-relaxed">
+                            本机还没装 pymobiledevice3 —— 先执行{' '}
+                            <code className="font-mono">bash setup.sh &lt;设备IP&gt;</code> 安装。
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

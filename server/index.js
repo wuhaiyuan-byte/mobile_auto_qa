@@ -1058,6 +1058,31 @@ app.get('/api/ios/wireless/connections', (_req, res) => {
 //   - 签名身份 / team    ← apps list 的 SignerIdentity / Entitlements
 // ---------------------------------------------------------------------------
 
+/**
+ * 「怎么拿到配对记录」的操作提示。
+ *
+ * 用户第一次接一台新 iPhone 时，卡点就是这一步 ——
+ * 把命令按**本机真实路径**拼出来，别让他去猜 pymobiledevice3 装在哪。
+ */
+app.get('/api/ios/register/hint', (_req, res) => {
+  const pmdBin = iosWireless.resolvePmdBin();
+  const pairDir = path.join(os.homedir(), '.local', 'share', 'pymobiledevice3');
+  const dumpScript = path.join(__dirname, '..', 'vendor', 'wda-remote-min', 'dump-pair-record.py');
+
+  res.json({
+    ok: true,
+    hasPmd: Boolean(pmdBin),
+    // 主路径：插一次 USB 配对（不需要 Mac）
+    pairCommand: pmdBin ? `sudo ${pmdBin} lockdown pair` : 'sudo pymobiledevice3 lockdown pair',
+    pairRecordDir: pairDir,
+    // 备选：从已信任的 Mac 导出
+    dumpCommand: fs.existsSync(dumpScript)
+      ? `python3 ${dumpScript} <目录> <UDID>`
+      : 'python3 dump-pair-record.py <目录> <UDID>',
+    hasDumpScript: fs.existsSync(dumpScript),
+  });
+});
+
 /** 校验并安装配对记录 */
 app.post('/api/ios/register', async (req, res) => {
   const { filename = '', contentBase64 = '' } = req.body || {};

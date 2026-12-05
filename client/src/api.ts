@@ -143,6 +143,17 @@ export const api = {
 
   // ---- iPhone 设备注册（上传配对记录）----
 
+  /** 「怎么拿到配对记录」的操作提示（含本机真实的 pymobiledevice3 路径） */
+  iosRegisterHint: () =>
+    request<{
+      ok: boolean;
+      hasPmd: boolean;
+      pairCommand: string;
+      pairRecordDir: string;
+      dumpCommand: string;
+      hasDumpScript: boolean;
+    }>('/api/ios/register/hint'),
+
   /** 校验并安装配对记录 */
   iosRegisterPair: (payload: { filename: string; contentBase64: string }) =>
     request<{
