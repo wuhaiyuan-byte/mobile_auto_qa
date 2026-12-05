@@ -22,6 +22,7 @@ const { runNativeLiveTest, normalizeChatEndpoint, postJsonIpv4 } = require('./vi
 const scrcpyStream = require('./scrcpyStream');
 const { isScrcpyAvailable, subscribeScrcpyH264, attachScrcpyWebSocket, cleanupAllScrcpy } = scrcpyStream;
 const { buildEnvObject: buildMidsceneEnv } = require('./midsceneEnv');
+const { MIDSCENE_MODEL_FAMILIES, isValidModelFamily } = require('./modelFamilies');
 
 // Global stability guards: never let EPIPE or unexpected async rejections crash the server
 process.on('uncaughtException', (err) => {
