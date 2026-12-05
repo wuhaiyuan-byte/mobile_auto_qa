@@ -81,13 +81,40 @@ export interface ModelConfig {
   };
 }
 
-export type StepType = 'ai' | 'aiAssert' | 'aiQuery' | 'aiWaitFor' | 'sleep' | 'runAdbShell';
+export type StepType =
+  | 'ai'
+  | 'aiAssert'
+  | 'aiQuery'
+  | 'aiWaitFor'
+  | 'sleep'
+  | 'runAdbShell'
+  /** 盲测（主题 + 档位）：探索摸底 → 规划 → 执行 三段式 */
+  | 'blindTest';
 
 export interface TestStep {
   id: string;
   type: StepType;
   content: string;
   note?: string;
+  /** 盲测档位：light 初步 / medium 中度 / deep 深度 */
+  depth?: BlindTestDepth;
+}
+
+/** 盲测档位 */
+export type BlindTestDepth = 'light' | 'medium' | 'deep';
+
+/** 盲测产出：探索发现 + 规划步骤 + 执行结果 */
+export interface BlindTestResult {
+  theme: string;
+  depth: BlindTestDepth;
+  depthLabel: string;
+  /** 探索发现：这个目标里有什么 */
+  inventory: { name: string; detail: string }[];
+  /** 规划步骤：两层（业务标题 + 可执行指令） */
+  plannedSteps: { title: string; instruction: string; checks: string }[];
+  planSource: 'model' | 'fallback';
+  explorationReportUrl?: string | null;
+  explorationElapsedMs?: number;
 }
 
 export interface TestSuite {
@@ -116,6 +143,8 @@ export interface RunStepResult {
 
 export interface TestReport {
   id: string;
+  /** 盲测三段式产出 */
+  blindTest?: BlindTestResult;
   suiteId: string;
   suiteName: string;
   miniAppName: string;
@@ -157,6 +186,8 @@ export interface ReportFlowScreen {
  */
 export interface ReportFlowStep {
   index: number;
+  /** 对应第几个「计划步骤」（盲测三段式时） */
+  planIndex?: number;
   from: number;
   to: number;
   status: 'passed' | 'failed';

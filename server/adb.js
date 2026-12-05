@@ -480,14 +480,15 @@ async function prepareDeviceForRun(serial) {
   const previousTimeout = await readScreenOffTimeout(s);
 
   // 1) 清理设备上残留的 scrcpy server（会占住屏幕编码器，导致新会话拿不到帧）
-  await shell('清理残留 scrcpy 进程', ["pkill -f 'com.genymobile.scrcpy[.]Server'"], 6000);
+  //    pkill 没有匹配到进程时返回非 0，属于正常情况，不计入失败项
+  await runAdb(['-s', s, 'shell', "pkill -f 'com.genymobile.scrcpy[.]Server'"], { timeout: 6000 });
 
   // 2) 内存体检：不够就先回收，避免 scrcpy 被 OOM 杀掉
   const memBefore = await readDeviceMemory(s);
   let memFreed = false;
   if (memBefore?.availableKb != null && memBefore.availableKb < 1.5 * 1024 * 1024) {
     await runAdb(['-s', s, 'shell', 'am', 'force-stop', 'com.tencent.mm'], { timeout: 6000 });
-    await shell('清理残留 scrcpy 进程', ["pkill -f 'com.genymobile.scrcpy[.]Server'"], 6000);
+    await runAdb(['-s', s, 'shell', "pkill -f 'com.genymobile.scrcpy[.]Server'"], { timeout: 6000 });
     memFreed = true;
   }
   const memAfter = await readDeviceMemory(s);

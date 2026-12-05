@@ -33,7 +33,15 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { api } from '../api';
-import type { DeviceDisplaySettings, DeviceItem, StepType, TestReport, TestStep, TestSuite } from '../types';
+import type {
+  BlindTestDepth,
+  DeviceDisplaySettings,
+  DeviceItem,
+  StepType,
+  TestReport,
+  TestStep,
+  TestSuite,
+} from '../types';
 import { ScrcpyPlayer } from './ScrcpyPlayer';
 
 interface TestStudioPageProps {
@@ -57,7 +65,15 @@ const STEP_TYPE_META: Record<StepType, { label: string; hint: string }> = {
   aiWaitFor: { label: 'aiWaitFor · 等待界面', hint: 'WAIT' },
   sleep: { label: 'sleep · 固定等待(ms)', hint: '0 TOKEN' },
   runAdbShell: { label: 'runAdbShell · ADB 命令', hint: '0 TOKEN' },
+  blindTest: { label: '盲测 · 主题(探索→规划→执行)', hint: '三段式' },
 };
+
+/** 盲测档位 */
+const BLIND_TEST_DEPTHS: { key: BlindTestDepth; label: string; desc: string }[] = [
+  { key: 'light', label: '初步', desc: '快速摸底主要入口，只验证最核心的几条路径（约 2 分钟）' },
+  { key: 'medium', label: '中度', desc: '覆盖每个一级入口，每个入口验证一个代表性内容（约 4 分钟）' },
+  { key: 'deep', label: '深度', desc: '所有入口与二级页面都过一遍，每个可测点都排一步（约 8 分钟）' },
+];
 
 const DEFAULT_POPUP_CONTEXT =
   '测试微信小程序过程中，如果出现广告弹窗、新人礼包、领券遮罩、隐私协议、定位或通知授权弹窗，请先点击关闭（× / 暂不 / 取消 / 以后再说 / 允许）处理弹窗，再继续执行原定步骤。';
@@ -830,13 +846,46 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                           </div>
                         </div>
 
-                        <textarea
-                          rows={2}
-                          value={st.content}
-                          onChange={(e) => updateStep(idx, { content: e.target.value })}
-                          placeholder="输入自然语言操作指令或 ADB 命令..."
-                          className="w-full px-2.5 py-1.5 text-xs border border-zinc-300 rounded bg-white focus:outline-none focus:border-zinc-950 resize-none"
-                        />
+                        {st.type === 'blindTest' ? (
+                          <div className="space-y-2">
+                            <input
+                              value={st.content}
+                              onChange={(e) => updateStep(idx, { content: e.target.value })}
+                              placeholder="盲测主题，例如：特爱服务号"
+                              className="w-full px-2.5 py-1.5 text-xs border border-zinc-300 rounded bg-white focus:outline-none focus:border-zinc-950"
+                            />
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {BLIND_TEST_DEPTHS.map((d) => (
+                                <button
+                                  key={d.key}
+                                  type="button"
+                                  onClick={() => updateStep(idx, { depth: d.key })}
+                                  title={d.desc}
+                                  className={`px-2 py-1.5 rounded border text-[11px] text-left transition-colors ${
+                                    (st.depth || 'medium') === d.key
+                                      ? 'border-zinc-950 bg-zinc-950 text-white'
+                                      : 'border-zinc-300 bg-white text-zinc-600 hover:border-zinc-600'
+                                  }`}
+                                >
+                                  <div className="font-semibold">{d.label}</div>
+                                  <div className="opacity-70 leading-tight mt-0.5">{d.desc.split('（')[0]}</div>
+                                </button>
+                              ))}
+                            </div>
+                            <p className="text-[10px] text-zinc-500 leading-relaxed">
+                              盲测会分三段执行：① 探索摸底（先搞清楚这个目标里有什么）→ ② 自动规划步骤 →
+                              ③ 按计划执行。报告会把「探索发现 / 规划步骤 / 执行结果」三段对齐展示。
+                            </p>
+                          </div>
+                        ) : (
+                          <textarea
+                            rows={2}
+                            value={st.content}
+                            onChange={(e) => updateStep(idx, { content: e.target.value })}
+                            placeholder="输入自然语言操作指令或 ADB 命令..."
+                            className="w-full px-2.5 py-1.5 text-xs border border-zinc-300 rounded bg-white focus:outline-none focus:border-zinc-950 resize-none"
+                          />
+                        )}
                       </div>
                     ))}
                   </div>

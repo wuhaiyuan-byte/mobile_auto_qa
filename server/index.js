@@ -23,6 +23,7 @@ const scrcpyStream = require('./scrcpyStream');
 const { isScrcpyAvailable, subscribeScrcpyH264, attachScrcpyWebSocket, cleanupAllScrcpy } = scrcpyStream;
 const { buildEnvObject: buildMidsceneEnv } = require('./midsceneEnv');
 const { MIDSCENE_MODEL_FAMILIES, isValidModelFamily } = require('./modelFamilies');
+const blindTest = require('./blindTest');
 
 // Global stability guards: never let EPIPE or unexpected async rejections crash the server
 process.on('uncaughtException', (err) => {
@@ -121,7 +122,11 @@ function buildEnvObject(modelConfig) {
   });
 }
 
-function buildMidsceneYaml(suite, deviceSerial, modelConfig, options = {}) {
+/**
+ * 构造 Midscene YAML 的各个 block（设备 / agent / flow）。
+ * 单独抽出来是为了让「盲测三段式」复用同一套设备与 agent 配置。
+ */
+function buildMidsceneBlocks(suite, deviceSerial, modelConfig, options = {}) {
   const includeDevice = options.includeDevice !== false;
   const opts = modelConfig?.options || {};
   const enableCache = !!opts.enableCache;
@@ -131,6 +136,7 @@ function buildMidsceneYaml(suite, deviceSerial, modelConfig, options = {}) {
   const isIos = includeDevice && iosWda.isIosSerial(deviceSerial);
   const flow = (suite.steps || [])
     .filter((st) => !(isIos && st.type === 'runAdbShell'))
+    .filter((st) => st.type !== 'blindTest')
     .map((st) => {
       if (st.type === 'runAdbShell') return { runAdbShell: st.content };
       if (st.type === 'sleep') return { sleep: Math.max(100, Number(st.content) || 2000) };
@@ -170,6 +176,11 @@ function buildMidsceneYaml(suite, deviceSerial, modelConfig, options = {}) {
     }
   }
 
+  return { deviceBlock, agentBlock, flow, actionContext, isIos, deepThink };
+}
+
+function buildMidsceneYaml(suite, deviceSerial, modelConfig, options = {}) {
+  const { deviceBlock, agentBlock, flow } = buildMidsceneBlocks(suite, deviceSerial, modelConfig, options);
   const doc = {
     ...deviceBlock,
     agent: agentBlock,
@@ -1986,8 +1997,10 @@ function parseMidsceneReport(reportFilename) {
     } catch {
       continue;
     }
+    let executionIndex = 0;
     for (const execution of dump.executions || []) {
-      for (const task of execution.tasks || []) tasks.push({ task, execution });
+      for (const task of execution.tasks || []) tasks.push({ task, execution, executionIndex });
+      executionIndex += 1;
     }
   }
 
@@ -2013,7 +2026,7 @@ function parseMidsceneReport(reportFilename) {
   // 动作表：Planning 产出计划，Action Space 真正执行
   const actions = [];
   let plannedAction = null;
-  for (const { task, execution } of tasks) {
+  for (const { task, execution, executionIndex } of tasks) {
     if (task.type === 'Planning') {
       const planned = Array.isArray(task.output?.actions) ? task.output.actions[0] : null;
       if (planned) {
@@ -2048,6 +2061,7 @@ function parseMidsceneReport(reportFilename) {
     }
     const locatedPixelResult = task.param?.locatedPixelResult || task.param?.locate?.locatedPixelResult;
     actions.push({
+      executionIndex: executionIndex ?? 0,
       actionType: plannedAction?.type || null,
       description:
         plannedAction?.description ||
@@ -2246,6 +2260,7 @@ function buildBusinessSteps(parsed, options = {}) {
 
     steps.push({
       index: steps.length,
+      planIndex: action.executionIndex ?? 0,
       from,
       to,
       status: action.status,
@@ -2280,6 +2295,54 @@ function saveReportSemantics(filename, payload) {
   const report = (store.reports || []).find((item) => String(item.midsceneReportUrl || '').endsWith(filename));
   if (report) report.businessSteps = payload.steps || [];
   writeStore(store);
+}
+
+/**
+ * 从模型返回里取出 JSON 对象。
+ *
+ * 现实里模型的回答经常是「思考文字 + 末尾一段 JSON」，
+ * 思考文字里也可能有花括号，直接取第一个 { 到最后一个 } 会解析失败。
+ * 这里做括号配对扫描，取**最后一个**能成功解析的顶层对象。
+ */
+function extractJsonObject(text) {
+  const raw = String(text || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '');
+  const candidates = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) { escaped = false; continue; }
+      if (ch === '\\') { escaped = true; continue; }
+      if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') { inString = true; continue; }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+      continue;
+    }
+    if (ch === '}') {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        candidates.push(raw.slice(start, i + 1));
+        start = -1;
+      }
+    }
+  }
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    try {
+      const parsed = JSON.parse(candidates[i]);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {}
+  }
+  throw new Error('模型未返回有效的 JSON');
 }
 
 function extractJsonArray(text) {
@@ -2366,7 +2429,7 @@ app.post('/api/midscene-reports/:filename/semantics', async (req, res) => {
         model: model.modelName,
         enable_thinking: false,
         temperature: 0.1,
-        max_tokens: Math.min(4096, Math.max(1024, payload.length * 120)),
+        max_tokens: Math.min(16384, Math.max(8192, payload.length * 300)),
         messages: [
           { role: 'system', content: SEMANTIC_SYSTEM_PROMPT },
           {
@@ -2378,7 +2441,9 @@ app.post('/api/midscene-reports/:filename/semantics', async (req, res) => {
       45000
     );
     const data = JSON.parse(response.text);
-    const content = data?.choices?.[0]?.message?.content || '';
+    const message = data?.choices?.[0]?.message || {};
+    // 有些模型会把答案放在 reasoning_content 里（content 为空）
+    const content = message.content || message.reasoning_content || '';
     const modelItems = extractJsonArray(content);
     const byIndex = new Map();
     for (const item of modelItems) {
@@ -2426,20 +2491,159 @@ function findMidsceneReportFilename(logs, startedMs) {
   }
 }
 
+/**
+ * 跑一个 Midscene 阶段（一次独立的 Midscene 运行）。
+ *
+ * 盲测三段式会跑三次：探索 → 执行（规划是纯模型调用，不占设备）。
+ * 每次都返回自己的报告文件，因此「探索发现」与「执行结果」可以分别呈现。
+ */
+
+/**
+ * 规划阶段：把探索得到的事实变成「内容清单 + 测试步骤」。
+ * 一次模型调用同时产出两份产物；失败则降级为直接使用探索动作。
+ */
+async function planBlindTest({ run, theme, depth, observations, modelConfig }) {
+  const prompt = blindTest.buildPlanningPrompt({ theme, depth, observations });
+  const model = modelConfig?.insight?.enabled && modelConfig?.insight?.apiKey
+    ? modelConfig.insight
+    : modelConfig?.defaultModel;
+  if (!model?.baseUrl || !model?.apiKey || !model?.modelName) {
+    run.logs.push(`[${nowTime()}] 未配置模型，无法生成测试计划，降级为直接使用探索动作`);
+    return blindTest.fallbackPlan(observations);
+  }
+  try {
+    const resp = await postJsonIpv4(
+      normalizeChatEndpoint(model.baseUrl),
+      { Authorization: `Bearer ${model.apiKey}` },
+      {
+        model: model.modelName,
+        enable_thinking: false,
+        temperature: 0.2,
+        // MiniMax 这类模型的思考量很大，token 给不够会 finish=length 导致拿不到 JSON
+        max_tokens: Math.min(16384, Math.max(8192, observations.length * 400)),
+        messages: [
+          { role: 'system', content: '你是资深测试负责人，只输出 JSON，不要输出任何解释文字。' },
+          { role: 'user', content: prompt },
+        ],
+      },
+      60000
+    );
+    const data = JSON.parse(resp.text);
+    const message = data?.choices?.[0]?.message || {};
+    // 有些模型（尤其开了思考的）会把答案放在 reasoning_content 里
+    const content = message.content || message.reasoning_content || '';
+    const parsed = extractJsonObject(content);
+    const inventory = Array.isArray(parsed?.inventory)
+      ? parsed.inventory
+          .filter((item) => item && item.name)
+          .map((item) => ({
+            name: String(item.name).slice(0, 60),
+            detail: String(item.detail || '').slice(0, 160),
+          }))
+      : [];
+    const steps = Array.isArray(parsed?.steps)
+      ? parsed.steps
+          .filter((item) => item && (item.instruction || item.title))
+          .map((item, index) => ({
+            title: String(item.title || `第 ${index + 1} 步`).slice(0, 60),
+            instruction: String(item.instruction || item.title || '').slice(0, 300),
+            checks: String(item.checks || '').slice(0, 200),
+          }))
+      : [];
+    if (!steps.length) throw new Error('模型未给出可执行步骤');
+    run.logs.push(
+      `[${nowTime()}] 规划完成：内容清单 ${inventory.length} 项 / 测试步骤 ${steps.length} 步`
+    );
+    return { inventory, steps, source: 'model' };
+  } catch (error) {
+    run.logs.push(`[${nowTime()}] 规划失败（${error.message}），降级为直接使用探索动作`);
+    return blindTest.fallbackPlan(observations);
+  }
+}
+
+/**
+ * 盲测三段式：① 探索摸底 → ② 规划 → ③ 按计划执行。
+ */
+async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
+  const theme = String(blindStep.content || '').trim() || '目标应用';
+  const depth = blindStep.depth || blindTest.DEFAULT_DEPTH;
+  const d = blindTest.getDepth(depth);
+  const blocks = buildMidsceneBlocks(suite, run.deviceSerial, modelConfig);
+
+  // ① 探索
+  const exploreYaml = blindTest.buildExplorationYaml({
+    theme,
+    depth,
+    deviceBlock: blocks.deviceBlock,
+    agentBlock: blocks.agentBlock,
+    baseContext: blocks.actionContext,
+  });
+  const explore = await runMidscenePhase({
+    run,
+    yamlText: exploreYaml,
+    label: `① 探索摸底 · ${theme}（${d.label}）`,
+    tmpSuffix: 'explore',
+    modelConfig,
+  });
+  if (!explore.reportFile) {
+    run.logs.push(`[${nowTime()}] 探索阶段未产出报告，跳过三段式`);
+    return { execution: explore, blind: null };
+  }
+  const exploreParsed = parseMidsceneReport(explore.reportFile);
+  const observations = blindTest.extractObservations(exploreParsed);
+  run.logs.push(`[${nowTime()}] 探索阶段记录到 ${observations.length} 个观察点`);
+
+  // ② 规划
+  const plan = await planBlindTest({ run, theme, depth, observations, modelConfig });
+
+  // ③ 执行
+  const execYaml = blindTest.buildExecutionYaml({
+    plannedSteps: plan.steps,
+    deviceBlock: blocks.deviceBlock,
+    agentBlock: blocks.agentBlock,
+    theme,
+  });
+  const execution = await runMidscenePhase({
+    run,
+    yamlText: execYaml,
+    label: `③ 按计划执行 · ${plan.steps.length} 步`,
+    tmpSuffix: 'exec',
+    modelConfig,
+  });
+
+  return {
+    execution,
+    blind: {
+      theme,
+      depth,
+      depthLabel: d.label,
+      inventory: plan.inventory,
+      plannedSteps: plan.steps,
+      planSource: plan.source,
+      explorationReportUrl: `/api/midscene-reports/${encodeURIComponent(explore.reportFile)}`,
+      explorationElapsedMs: explore.elapsed,
+    },
+  };
+}
+
+/**
+ * 跑一个 Midscene 阶段（一次独立的 Midscene 运行）。
+ *
+ * 盲测三段式会跑三次：探索 → 执行（规划是纯模型调用，不占设备）。
+ * 每次都返回自己的报告文件，因此「探索发现」与「执行结果」可以分别呈现。
+ */
 async function executeLiveMidsceneRun(run, suite, modelConfig) {
   const startedMs = Date.now();
-  const yamlText = buildMidsceneYaml(suite, run.deviceSerial, modelConfig);
-  const tmpFile = path.join(os.tmpdir(), `autoqa-${run.id}.yaml`);
-  fs.writeFileSync(tmpFile, yamlText, 'utf8');
-
-  const node22 = path.join(__dirname, '..', '.runtime', 'node22', 'bin', 'node');
-  const midsceneBin = path.join(__dirname, '..', '.runtime', 'midscene', 'node_modules', '.bin', 'midscene');
-  const env = buildEnvObject(modelConfig);
-
+  const blindStep = (suite.steps || []).find((st) => st.type === 'blindTest');
   run.logs.push(`[${nowTime()}] 启动原生官方 Midscene 引擎 (Node 22 + @midscene/cli)`);
   run.logs.push(`[${nowTime()}] 目标真机: ${run.deviceSerial}`);
-  run.logs.push(`[${nowTime()}] 模型接口: ${env.MIDSCENE_MODEL_BASE_URL} | 模型: ${env.MIDSCENE_MODEL_NAME}`);
-  run.logs.push(`[${nowTime()}] YAML 路径: ${tmpFile}`);
+  const envPreview = buildEnvObject(modelConfig);
+  run.logs.push(
+    `[${nowTime()}] 模型: 规划=${envPreview.MIDSCENE_MODEL_NAME} | 视觉=${envPreview.MIDSCENE_INSIGHT_MODEL_NAME || '跟随默认'} | 定位=${envPreview.MIDSCENE_LOCATE_MODEL_NAME || '跟随默认'}`
+  );
+  run.logs.push(
+    `[${nowTime()}] 执行模式: ${(suite.steps || []).some((st) => st.type === 'blindTest') ? '盲测三段式（探索 → 规划 → 执行）' : '固定步骤'}`
+  );
 
   // 设备预检 + 唤醒常亮：无线调试在息屏后会被系统自动关闭，必须让屏幕保持亮着
   const devicePrep = { previousTimeout: null };
@@ -2473,6 +2677,101 @@ async function executeLiveMidsceneRun(run, suite, modelConfig) {
   // 时间线记录器：即使会话被设备端回收也会自动重建，保证整轮都有数据
   scrcpyStream.startTimelineRecorder(timelineSerial);
 
+
+  // ===== 执行 =====
+  // 固定步骤 → 单阶段；盲测步骤 → 探索 / 规划 / 执行 三阶段
+  let phaseResult;
+  let blind = null;
+  run.steps.forEach((s) => {
+    s.status = 'running';
+  });
+
+  if (blindStep) {
+    const outcome = await executeBlindTestPhases({ run, suite, modelConfig, blindStep });
+    phaseResult = outcome.execution;
+    blind = outcome.blind;
+  } else {
+    const yamlText = buildMidsceneYaml(suite, run.deviceSerial, modelConfig);
+    phaseResult = await runMidscenePhase({
+      run,
+      yamlText,
+      label: 'Midscene 执行',
+      tmpSuffix: 'main',
+      modelConfig,
+    });
+  }
+
+  if (blind) {
+    run.blindTest = blind;
+  }
+
+  // ===== 收尾 =====
+  activeRunControls.delete(run.id);
+  adb
+    .restoreDeviceAfterRun(run.deviceSerial, devicePrep.previousTimeout)
+    .catch(() => {});
+  // 保存本次跑测期间的画面变化时间线（用于计算每一步的加载耗时）
+  try {
+    scrcpyStream.stopTimelineRecorder(timelineSerial);
+    run.deviceTimeline = scrcpyStream.getFrameTimeline(timelineSerial, startedMs - 2000);
+    const summaryFrames = (run.deviceTimeline || []).length;
+    if (summaryFrames > 0) {
+      run.logs.push(`[${nowTime()}] 已记录画面变化时间线 ${summaryFrames} 帧（用于计算页面加载耗时）`);
+    }
+  } catch {}
+
+  const ok = phaseResult.ok;
+  const manuallyStopped = phaseResult.manuallyStopped;
+  const code = phaseResult.code;
+  run.durationMs = Date.now() - startedMs;
+  run.finishedAt = new Date().toISOString();
+  run.status = manuallyStopped ? 'stopped' : ok ? 'passed' : 'failed';
+
+  const reportFile = phaseResult.reportFile;
+  if (reportFile) {
+    run.midsceneReportUrl = `/api/midscene-reports/${encodeURIComponent(reportFile)}`;
+    run.logs.push(`[${nowTime()}] 已关联官方可视化截图回放报告: ${reportFile}`);
+  }
+
+  const avgMs = Math.round(run.durationMs / Math.max(1, run.steps.length));
+  run.steps.forEach((s) => {
+    s.status = ok ? 'passed' : 'failed';
+    s.durationMs = avgMs;
+    s.message = manuallyStopped
+      ? '任务已手动终止'
+      : ok
+      ? '官方 Midscene 执行通过（可点击上方打开官方截图回放）'
+      : `官方 Midscene 退出码 ${code}，请查看日志或官方回放报告`;
+  });
+  run.summary = {
+    total: run.steps.length,
+    passed: ok ? run.steps.length : 0,
+    failed: ok ? 0 : run.steps.length,
+    passRate: ok ? 100 : 0,
+    estimatedTokens: run.steps.filter((s) => s.type !== 'runAdbShell').length * 1800,
+  };
+  run.logs.push(
+    manuallyStopped
+      ? `[${nowTime()}] Midscene 已手动终止，耗时 ${(run.durationMs / 1000).toFixed(2)}s`
+      : `[${nowTime()}] Midscene 执行结束，退出码: ${code}，总耗时 ${(run.durationMs / 1000).toFixed(2)}s`
+  );
+
+  const store = readStore();
+  store.reports.unshift(JSON.parse(JSON.stringify(run)));
+  store.reports = store.reports.slice(0, 50);
+  writeStore(store);
+}
+
+async function runMidscenePhase({ run, yamlText, label, tmpSuffix, modelConfig }) {
+  const tmpFile = path.join(os.tmpdir(), `autoqa-${run.id}-${tmpSuffix}.yaml`);
+  fs.writeFileSync(tmpFile, yamlText, 'utf8');
+
+  const node22 = path.join(__dirname, '..', '.runtime', 'node22', 'bin', 'node');
+  const midsceneBin = path.join(__dirname, '..', '.runtime', 'midscene', 'node_modules', '.bin', 'midscene');
+  const env = buildEnvObject(modelConfig);
+  const startedAt = Date.now();
+  run.logs.push(`[${nowTime()}] ▶ ${label} 开始`);
+
   const child = spawn(node22, [midsceneBin, tmpFile], {
     env,
     cwd: path.join(__dirname, '..', '.runtime', 'midscene'),
@@ -2480,7 +2779,6 @@ async function executeLiveMidsceneRun(run, suite, modelConfig) {
   });
 
   let manuallyStopped = false;
-
   const signalGroup = (sig) => {
     try {
       process.kill(-child.pid, sig);
@@ -2510,80 +2808,27 @@ async function executeLiveMidsceneRun(run, suite, modelConfig) {
     },
   });
 
-  run.steps.forEach((s) => {
-    s.status = 'running';
-  });
-
   child.stdout.on('data', (chunk) => {
-    const lines = chunk.toString().split('\n').filter(Boolean);
-    for (const l of lines) run.logs.push(`[${nowTime()}] ${l}`);
+    for (const l of chunk.toString().split('\n').filter(Boolean)) run.logs.push(`[${nowTime()}] ${l}`);
   });
-
   child.stderr.on('data', (chunk) => {
-    const lines = chunk.toString().split('\n').filter(Boolean);
-    for (const l of lines) run.logs.push(`[${nowTime()}] ${l}`);
+    for (const l of chunk.toString().split('\n').filter(Boolean)) run.logs.push(`[${nowTime()}] ${l}`);
   });
-
   child.on('error', (err) => {
     run.logs.push(`[${nowTime()}] 启动失败: ${err.message}`);
   });
 
-  child.on('close', (code) => {
-    activeRunControls.delete(run.id);
-    try {
-      fs.unlinkSync(tmpFile);
-    } catch {}
-    // 恢复设备息屏策略
-    adb
-      .restoreDeviceAfterRun(run.deviceSerial, devicePrep.previousTimeout)
-      .catch(() => {});
-    // 保存本次跑测期间的画面变化时间线（用于计算每一步的加载耗时）
-    try {
-      scrcpyStream.stopTimelineRecorder(timelineSerial);
-      run.deviceTimeline = scrcpyStream.getFrameTimeline(timelineSerial, startedMs - 2000);
-      const summaryFrames = (run.deviceTimeline || []).length;
-      if (summaryFrames > 0) {
-        run.logs.push(`[${nowTime()}] 已记录画面变化时间线 ${summaryFrames} 帧（用于计算页面加载耗时）`);
-      }
-    } catch {}
-    const ok = !manuallyStopped && code === 0;
-    run.durationMs = Date.now() - startedMs;
-    run.finishedAt = new Date().toISOString();
-    run.status = manuallyStopped ? 'stopped' : ok ? 'passed' : 'failed';
-
-    const reportFile = findMidsceneReportFilename(run.logs, startedMs);
-    if (reportFile) {
-      run.midsceneReportUrl = `/api/midscene-reports/${encodeURIComponent(reportFile)}`;
-      run.logs.push(`[${nowTime()}] 已关联官方可视化截图回放报告: ${reportFile}`);
-    }
-
-    const avgMs = Math.round(run.durationMs / Math.max(1, run.steps.length));
-    run.steps.forEach((s) => {
-      s.status = ok ? 'passed' : 'failed';
-      s.durationMs = avgMs;
-      s.message = manuallyStopped
-        ? '任务已手动终止'
-        : ok
-        ? '官方 Midscene 执行通过（可点击上方打开官方截图回放）'
-        : `官方 Midscene 退出码 ${code}，请查看日志或官方回放报告`;
+  return new Promise((resolve) => {
+    child.on('close', (code) => {
+      try { fs.unlinkSync(tmpFile); } catch {}
+      const reportFile = findMidsceneReportFilename(run.logs, startedAt);
+      const elapsed = Date.now() - startedAt;
+      run.logs.push(
+        `[${nowTime()}] ◼ ${label} 结束，退出码 ${code}，耗时 ${(elapsed / 1000).toFixed(2)}s` +
+          (reportFile ? `，报告 ${reportFile}` : '')
+      );
+      resolve({ ok: !manuallyStopped && code === 0, code, reportFile, elapsed, manuallyStopped });
     });
-    run.summary = {
-      total: run.steps.length,
-      passed: ok ? run.steps.length : 0,
-      failed: ok ? 0 : run.steps.length,
-      passRate: ok ? 100 : 0,
-      estimatedTokens: run.steps.filter((s) => s.type !== 'runAdbShell').length * 1800,
-    };
-    run.logs.push(
-      manuallyStopped
-        ? `[${nowTime()}] Midscene 已手动终止，耗时 ${(run.durationMs / 1000).toFixed(2)}s`
-        : `[${nowTime()}] Midscene 执行结束，退出码: ${code}，总耗时 ${(run.durationMs / 1000).toFixed(2)}s`
-    );
-
-    const store = readStore();
-    store.reports.unshift(JSON.parse(JSON.stringify(run)));
-    store.reports = store.reports.slice(0, 50);
-    writeStore(store);
   });
 }
 

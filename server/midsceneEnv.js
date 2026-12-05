@@ -60,6 +60,18 @@ function buildEnvObject(modelConfig, options = {}) {
   // 强制 Node 22 子进程优先用 IPv4 解析
   env.NODE_OPTIONS = `${env.NODE_OPTIONS ? env.NODE_OPTIONS + ' ' : ''}--dns-result-order=ipv4first`;
 
+  // 模型调用超时：Midscene 默认没有超时（OpenAI SDK 默认 10 分钟），
+  // 遇到思考量大的模型就会长时间挂住，整个任务卡死。
+  const modelTimeout = Math.max(30, Number(options.modelTimeoutMs) || 120) * 1000;
+  for (const key of [
+    'MIDSCENE_MODEL_TIMEOUT',
+    'MIDSCENE_PLANNING_MODEL_TIMEOUT',
+    'MIDSCENE_INSIGHT_MODEL_TIMEOUT',
+    'MIDSCENE_LOCATE_MODEL_TIMEOUT',
+  ]) {
+    env[key] = String(modelTimeout);
+  }
+
   const pathParts = [];
   if (node22Bin && fs.existsSync(node22Bin)) pathParts.push(node22Bin);
   if (adbBin && adbBin !== 'adb') {

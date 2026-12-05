@@ -566,6 +566,110 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                       </div>
                     )}
 
+                  {/* 盲测三段式：探索发现 / 规划步骤 */}
+                  {active.blindTest && (
+                    <div className="space-y-4">
+                      <div className="rounded-lg border border-zinc-200 bg-white p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                          <div>
+                            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">
+                              ① 探索发现
+                            </h3>
+                            <p className="mt-1 text-xs text-zinc-500">
+                              盲测主题「{active.blindTest.theme}」（{active.blindTest.depthLabel}档）——
+                              机器先摸了一遍底，这里是它看到的「里面有什么」。
+                            </p>
+                          </div>
+                          {active.blindTest.explorationReportUrl && (
+                            <a
+                              href={active.blindTest.explorationReportUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 rounded border border-zinc-300 bg-white px-2.5 py-1 text-[11px] text-zinc-700 hover:border-zinc-950"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                              探索阶段回放
+                            </a>
+                          )}
+                        </div>
+                        {active.blindTest.inventory.length ? (
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                            {active.blindTest.inventory.map((item, index) => (
+                              <div key={`${item.name}-${index}`} className="rounded-md border border-zinc-200 bg-zinc-50 px-3 py-2">
+                                <div className="text-xs font-semibold text-zinc-900">{item.name}</div>
+                                {item.detail && <div className="mt-0.5 text-[11px] leading-relaxed text-zinc-500">{item.detail}</div>}
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="rounded-md border border-dashed border-zinc-300 px-3 py-4 text-center text-[11px] text-zinc-500">
+                            本次未产出内容清单（探索阶段可能未完成）
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="rounded-lg border border-zinc-200 bg-white p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                          <div>
+                            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">
+                              ② 规划步骤
+                            </h3>
+                            <p className="mt-1 text-xs text-zinc-500">
+                              基于上面的内容清单自动规划，共 {active.blindTest.plannedSteps.length} 步。
+                              {active.blindTest.planSource === 'fallback' && '（本次规划失败，已降级为直接使用探索动作）'}
+                            </p>
+                          </div>
+                        </div>
+                        {active.blindTest.plannedSteps.length ? (
+                          <div className="overflow-hidden rounded-md border border-zinc-200">
+                            <table className="w-full border-collapse text-left">
+                              <thead>
+                                <tr className="bg-zinc-50 text-[10px] font-mono uppercase text-zinc-500">
+                                  <th className="border-b border-zinc-200 px-3 py-2">#</th>
+                                  <th className="border-b border-zinc-200 px-3 py-2">测试目标</th>
+                                  <th className="border-b border-zinc-200 px-3 py-2">执行动作</th>
+                                  <th className="border-b border-zinc-200 px-3 py-2">验收点</th>
+                                  <th className="border-b border-zinc-200 px-3 py-2">执行情况</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-zinc-100 text-xs">
+                                {active.blindTest.plannedSteps.map((step, index) => (
+                                  <tr key={`${step.title}-${index}`} className="align-top">
+                                    <td className="px-3 py-2 font-mono text-zinc-400">{index + 1}</td>
+                                    <td className="px-3 py-2 font-medium text-zinc-900">{step.title}</td>
+                                    <td className="px-3 py-2 text-zinc-600">{step.instruction}</td>
+                                    <td className="px-3 py-2 text-zinc-500">{step.checks || '-'}</td>
+                                    <td className="px-3 py-2 text-[11px] text-zinc-500">
+                                      {(() => {
+                                        const related = steps.filter((s) => s.planIndex === index);
+                                        if (!related.length) return '未执行';
+                                        const failed = related.filter((s) => s.status === 'failed').length;
+                                        return (
+                                          <span className={failed ? 'text-red-600' : 'text-zinc-600'}>
+                                            {related.length} 个动作{failed ? ` · ${failed} 处失败` : ''}
+                                          </span>
+                                        );
+                                      })()}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        ) : (
+                          <div className="rounded-md border border-dashed border-zinc-300 px-3 py-4 text-center text-[11px] text-zinc-500">
+                            本次未生成独立计划
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 pt-1">
+                        <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">③ 执行结果</h3>
+                        <span className="h-px flex-1 bg-zinc-200" />
+                      </div>
+                    </div>
+                  )}
+
                   <div ref={fullscreenRef} className={isFullscreen ? 'fixed inset-0 z-50 bg-white p-4 flex flex-col gap-3 overflow-hidden' : ''}>
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div>
@@ -710,6 +814,9 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                           <thead>
                             <tr className="bg-zinc-50 text-[10px] font-mono uppercase text-zinc-500">
                               <th className="border-b border-zinc-200 px-3 py-2.5">步骤</th>
+                              {active.blindTest && (
+                                <th className="border-b border-zinc-200 px-3 py-2.5">对应计划</th>
+                              )}
                               <th className="border-b border-zinc-200 px-3 py-2.5">业务动作</th>
                               <th className="border-b border-zinc-200 px-3 py-2.5">画面</th>
                               <th className="border-b border-zinc-200 px-3 py-2.5">结果</th>
@@ -850,6 +957,13 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                               <td className="px-3 py-2.5 font-mono text-zinc-500">
                                 Step {String(step.index + 1).padStart(2, '0')}
                               </td>
+                              {active.blindTest && (
+                                <td className="px-3 py-2.5 text-[11px] text-zinc-500">
+                                  {active.blindTest.plannedSteps[step.planIndex ?? 0]?.title
+                                    ? `计划 ${(step.planIndex ?? 0) + 1} · ${active.blindTest.plannedSteps[step.planIndex ?? 0].title}`
+                                    : '-'}
+                                </td>
+                              )}
                               <td className="px-3 py-2.5">
                                 <div className="font-medium text-zinc-900">{step.title || '待整理'}</div>
                                 {step.description && <div className="mt-0.5 text-[11px] text-zinc-500">{step.description}</div>}
