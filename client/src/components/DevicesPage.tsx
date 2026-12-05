@@ -441,6 +441,14 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                           ) : (
                             <>
                               <span className="text-sm font-semibold text-zinc-950">{d.name}</span>
+                              {d.mode === 'ios-wda' && (
+                                <span
+                                  className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-950 text-white"
+                                  title="通过 Wi-Fi 隧道连接的 iPhone"
+                                >
+                                  无线
+                                </span>
+                              )}
                               {!d.isEphemeral && (
                                 <button
                                   onClick={() => {
