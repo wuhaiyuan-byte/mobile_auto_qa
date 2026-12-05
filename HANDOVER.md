@@ -791,3 +791,100 @@ cd "/home/opencode/oc-team-platform/data/sandboxes/usr_2e50b5b2b122/workspace/mo
 ```
 
 访问地址：`http://192.168.3.220:3080`（`127.0.0.1:3080` 等价）。
+
+---
+
+# 第 13 轮 · iPhone 无线连接接入平台（2026-12-05）
+
+## 13.1 做了什么
+
+把**用户已验证的** `wda-remote-min` 方案接进平台，iPhone 现在不用插 USB、不用 Mac
+就能接入平台跑盲测、出报告。
+
+方案本身（`vendor/wda-remote-min/`）保持原样，平台只是**编排**它：
+
+```
+平台 → sudo bash wifi.sh → 建内核 TUN → 通过隧道起 WDA runner → 拿到 WDA 地址
+     → 注册成 ios:// 设备 → 复用现有全部 iOS 链路（投屏 / 点击 / 截图 / Midscene）
+```
+
+## 13.2 关键结论（踩过的坑）
+
+### ① iOS 的 WDA 只绑设备回环 —— 隧道是唯一通路
+
+Wi-Fi 直连 8100 会被丢 SYN（实测 `ConnectionRefused`）。所以「无线连接」不是平台绕圈子，
+是 iOS 的硬性限制。
+
+### ② 隧道地址是 IPv6，而平台写死了 `family: 4`
+
+这是接进去的第一个真障碍。`server/iosWda.js` 的 `wdaRequest` 原来 `family: 4`，
+隧道给的 `fdXX::1` 是 IPv6 → 连不上。改成按地址自适应（IPv6 用 `family: 6`）。
+MJPEG 流那处同样要改，否则投屏是黑的。
+
+### ③ Midscene YAML 的 `ios.wdaHost` 必须带方括号
+
+Midscene 内部按 `http://${wdaHost}:${wdaPort}` 拼 URL，IPv6 字面量不加方括号会直接抛
+**`Invalid URL`**，任务 0.5 秒就挂。平台用 `iosWda.toUrlHost()` 统一处理：
+
+```yaml
+ios:
+  wdaHost: "[fd00::1]"
+  wdaPort: 8100
+```
+
+### ④ `ios://` 序列号解析要区分 IPv4 和 IPv6
+
+`ios://fd55:c043:dbc0::2`（无括号）会被误切成 host/port。
+判定规则：**尾段是纯数字且 ≤5 位 → 是端口**；否则整串都是 host。
+
+### ⑤ 只有建内核 TUN 需要 root
+
+`wifi.sh` 里只有 `tun-wifi.py` 建 utun 这一步要 root，其余普通用户权限。
+平台自动判断当前是否 root：是 root 直接跑，否则 `sudo` 提权；都失败时给明确提示
+而不是静默卡在「连接中」。
+
+### ⑥ 沙箱里无法端到端验证内核隧道
+
+沙箱设了 `no new privileges`，`sudo` 提不了权（`sudo: The "no new privileges" flag is set`）。
+这是**沙箱限制，不是方案问题** —— 用户方案本身已验证。
+改用「模拟 WDA 的 IPv6 服务」验证平台侧逻辑（客户端链路、Midscene 链路、UI 链路），
+内核隧道那段留给有 root 的环境。
+
+## 13.3 验证结果
+
+| 项 | 结果 |
+| :--- | :--- |
+| 环境自检 API | ✅ 配对记录 + pymobiledevice3 均就位 |
+| mDNS 扫描 | ✅ 扫到真实 iPhone `192.168.3.40` |
+| IPv6 客户端链路 | ✅ 设备信息 / 截图 / 点击全通 |
+| Midscene `ios:` target | ✅ 端到端跑通（截图 → 模型定位 → 动作） |
+| 平台 YAML 生成 | ✅ `wdaHost: "[fd00::1]"` |
+| Android 侧回归 | ✅ YAML 与设备列表均无变化 |
+| UI | ✅ 向导（自检/扫描/进度）+ 设备页会话管理 |
+
+## 13.4 新增文件
+
+| 文件 | 作用 |
+| :--- | :--- |
+| `server/iosWireless.js` | 无线连接管理器：托管隧道、解析地址、连接生命周期 |
+| `docs/IPHONE-WIRELESS.md` | 平台侧使用与排查文档 |
+| `vendor/wda-remote-min/` | 用户提供的已验证方案（`pair-record/` 已 gitignore） |
+
+## 13.5 新增 API
+
+| 方法 | 路径 |
+| :--- | :--- |
+| `GET` | `/api/ios/wireless/preflight` |
+| `GET` | `/api/ios/wireless/scan` |
+| `POST` | `/api/ios/wireless/connect` |
+| `GET` | `/api/ios/wireless/status/:id` |
+| `GET` | `/api/ios/wireless/connections` |
+| `POST` | `/api/ios/wireless/disconnect/:id` |
+
+## 13.6 下一轮建议
+
+1. **在有 root 的环境跑一次真机 iPhone 盲测**，验证报告回放（iOS 画面尺寸/坐标与
+   Android 不同，报告的应用地图布局可能要针对 iPhone 调一版）。
+2. **iOS 端加载耗时**：WDA 的截图频率比 scrcpy 低，加载性能测量的阈值（2s）
+   可能要按 iOS 重新标定。
+3. **iPhone 掉线**：iPhone 息屏会关无线连接 —— 需要在隧道里做保活或明确提示保持解锁。
