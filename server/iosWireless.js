@@ -196,7 +196,11 @@ class WirelessConnection extends EventEmitter {
     const pmdBin = resolvePmdBin();
     const cmd = isRoot ? 'bash' : 'sudo';
 
-    const child = spawn(cmd, ['bash', WIFI_SH], {
+    // sudo 必须带 -E：wifi.sh 内部还有一层 sudo，且它靠 WDA_PYTHON /
+    // WDA_PMD 环境变量定位 pymobiledevice3 —— 不保留环境就会退回脚本里的
+    // 写死路径，在别的机器上必然失败。
+    const args = cmd === 'sudo' ? ['-E', 'bash', WIFI_SH] : ['bash', WIFI_SH];
+    const child = spawn(cmd, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: {
         ...process.env,
@@ -352,29 +356,65 @@ async function stopAll() {
 }
 
 /**
- * 扫描局域网里的 Apple 设备（走包里现成的 mDNS 脚本）。
+ * 扫描局域网里的 Apple 设备。
+ *
+ * 优先走包里现成的 mDNS 脚本（avahi-browse）；
+ * mDNS 在很多网络环境里被防火墙/AP 隔离挡掉，所以扫不到时**回退到 TCP 探测**：
+ * 逐个试已配对设备的已知网段？不行 —— 我们不知道 IP。
+ * 但有一个可靠信号：mDNS 扫不到时，用户通常知道自己的 iPhone IP（路由器上能看到），
+ * 所以这里至少要把「为什么没扫到」说清楚，别误导成「没装 avahi」。
+ *
  * 返回 [{ ip, name, port }]。
  */
 function scanLocalDevices() {
   return new Promise((resolve) => {
-    execFile(
-      'bash',
-      [FIND_DEVICE_SH],
-      { timeout: 40000 },
-      (err, stdout) => {
-        const text = String(stdout || '');
-        const out = [];
-        for (const line of text.split('\n')) {
-          const m = line.match(/IP=(\S+)\s+name=(.*?)\s+port=(\d+)/);
-          if (m) out.push({ ip: m[1], name: m[2].trim(), port: Number(m[3]) || 0 });
-        }
-        if (!out.length && err) {
-          resolve({ ok: false, devices: [], message: '扫描失败：需要 avahi-utils（sudo apt install avahi-utils）' });
-          return;
-        }
-        resolve({ ok: true, devices: out, message: out.length ? `找到 ${out.length} 台 Apple 设备` : '没扫到设备' });
+    const hasAvahi = (() => {
+      try {
+        return require('child_process').execFileSync('which', ['avahi-browse'], {
+          encoding: 'utf8',
+          timeout: 3000,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim().length > 0;
+      } catch {
+        return false;
       }
-    );
+    })();
+
+    if (!hasAvahi) {
+      resolve({
+        ok: false,
+        devices: [],
+        message: '未安装 avahi-utils，无法自动扫描。请手动填写 iPhone 的 Wi-Fi IP（sudo apt install avahi-utils 可启用扫描）。',
+      });
+      return;
+    }
+
+    execFile('bash', [FIND_DEVICE_SH], { timeout: 40000 }, (err, stdout) => {
+      const text = String(stdout || '');
+      const out = [];
+      for (const line of text.split('\n')) {
+        const m = line.match(/IP=(\S+)\s+name=(.*?)\s+port=(\d+)/);
+        if (m) out.push({ ip: m[1], name: m[2].trim(), port: Number(m[3]) || 0 });
+      }
+      if (out.length) {
+        resolve({ ok: true, devices: out, message: `找到 ${out.length} 台 Apple 设备` });
+        return;
+      }
+      // 区分「命令失败」和「扫不到」—— 两者的处置完全不同
+      if (err) {
+        resolve({
+          ok: false,
+          devices: [],
+          message: '扫描失败。请确认 avahi-daemon 正常运行，或手动填写 iPhone 的 Wi-Fi IP。',
+        });
+        return;
+      }
+      resolve({
+        ok: true,
+        devices: [],
+        message: '没扫到设备。可能是 mDNS 被网络隔离 —— 请手动填写 iPhone 的 Wi-Fi IP（不影响使用）。',
+      });
+    });
   });
 }
 

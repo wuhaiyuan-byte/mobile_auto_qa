@@ -25,18 +25,26 @@ cleanup() { kill $TUN_PID 2>/dev/null; }
 trap cleanup EXIT INT TERM
 
 echo "==> [1/3] 经 Wi-Fi 建 CoreDevice 隧道 (设备 $HOST)"
-sudo "$PY" "$HERE/tun-wifi.py" "$HOST" > /tmp/tun-wifi.log 2>&1 &
+# sudo -E：保留 WDA_PYTHON / WDA_DEVICE_HOST 等环境变量，
+# 否则内层 sudo 会清空环境，退回脚本里写死的默认路径。
+sudo -E "$PY" "$HERE/tun-wifi.py" "$HOST" > /tmp/tun-wifi.log 2>&1 &
 TUN_PID=$!
 
 for i in $(seq 1 30); do
-  ADDR=$(grep -oE "隧道就绪: [0-9a-f:]+" /tmp/tun-wifi.log 2>/dev/null | tail -1 | awk '{print $3}')
-  [ -n "${ADDR:-}" ] && break
+  # tun-wifi.py 打印的是「隧道就绪: <IPv6地址>:<RSD端口>」，
+  # 这里要拆成地址和端口两段。
+  # 注意 awk 取的是 $2 不是 $3 —— 「隧道就绪: <地址>」按空格分隔只有 2 个字段，
+  # 原写法 $3 恒为空，是一处 off-by-one。
+  TUN_LINE=$(grep -oE "隧道就绪: [0-9a-f:]+" /tmp/tun-wifi.log 2>/dev/null | tail -1 | awk '{print $2}')
+  ADDR="${TUN_LINE%:*}"
+  RSD_PORT="${TUN_LINE##*:}"
+  if [ -n "${ADDR:-}" ] && [ -n "${RSD_PORT:-}" ]; then break; fi
+  ADDR=""; RSD_PORT=""
   sleep 2
 done
 if [ -z "${ADDR:-}" ]; then
   echo "!! 隧道没建起来:"; cat /tmp/tun-wifi.log; exit 1
 fi
-RSD_PORT=$(grep -oE "隧道就绪: [0-9a-f:]+:[0-9]+" /tmp/tun-wifi.log | tail -1 | awk -F: '{print $NF}')
 echo "    隧道内设备地址: $ADDR (RSD 端口 $RSD_PORT)"
 
 echo "==> [2/3] 通过隧道起 WDA runner: $BUNDLE"

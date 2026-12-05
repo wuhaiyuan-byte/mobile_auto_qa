@@ -787,12 +787,15 @@ function saveConfirmedDeviceToStore(device) {
 
 app.post('/api/devices/connect-ios', async (req, res) => {
   const { host, wdaPort = 8100, mjpegPort = 9100, name, save = false } = req.body || {};
+  // host 可能是 IPv4（192.168.3.40）、IPv6 字面量（fd00::1 或 [fd00::1]）。
+  // 不能按 ':' 切 —— 那会把 IPv6 切坏。这里只剥协议前缀和路径，
+  // 方括号交给 iosWda.parseIosSerial 处理。
   const cleanHost = String(host || '')
     .trim()
     .replace(/^https?:\/\//i, '')
     .replace(/\/.*$/, '')
-    .split(':')[0]
-    .trim();
+    .trim()
+    .replace(/^\[|\]$/g, '');
   const portNum = Number(wdaPort) || 8100;
   const mjpegNum = Number(mjpegPort) || 9100;
   if (!cleanHost) {
