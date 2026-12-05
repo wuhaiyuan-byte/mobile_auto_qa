@@ -1207,6 +1207,37 @@ setInterval(async () => {
         adb.pingHeartbeat(d.serial).catch(() => {});
       }
     }
+
+    // 掉线设备自动重连：这类机器的无线调试会自己断（息屏后被系统关闭 / 端口重置），
+    // 重连能救回一部分 —— 端口没变时直接连，变了就靠 mDNS 重新发现。
+    for (const dev of store.savedDevices || []) {
+      if (dev.mode !== 'wifi' || !dev.ip) continue;
+      const cfg = findReusableDeviceSettings(store, dev.serial);
+      if (!cfg?.keepAlive) continue;
+      const online = (live.devices || []).some(
+        (d) => d.serial === dev.serial && d.state === 'device'
+      );
+      if (online) continue;
+      const reconnect = await adb.reconnectDevice({
+        ip: dev.ip,
+        port: dev.port,
+        mdnsInstance: dev.mdnsInstance,
+      });
+      if (reconnect.ok) {
+        console.log(`[AutoQA] 设备 ${dev.name || dev.serial} 已自动重连: ${reconnect.endpoint} (${reconnect.via})`);
+        // 端口变了就更新记录，避免下次还用旧端口
+        if (reconnect.ip && reconnect.port && reconnect.port !== dev.port) {
+          const s2 = readStore();
+          const target = (s2.savedDevices || []).find((item) => item.serial === dev.serial);
+          if (target) {
+            target.port = reconnect.port;
+            target.ip = reconnect.ip;
+            if (reconnect.mdnsInstance) target.mdnsInstance = reconnect.mdnsInstance;
+            writeStore(s2);
+          }
+        }
+      }
+    }
   } catch {}
 }, 45000);
 
@@ -2297,7 +2328,7 @@ function findMidsceneReportFilename(logs, startedMs) {
   }
 }
 
-function executeLiveMidsceneRun(run, suite, modelConfig) {
+async function executeLiveMidsceneRun(run, suite, modelConfig) {
   const startedMs = Date.now();
   const yamlText = buildMidsceneYaml(suite, run.deviceSerial, modelConfig);
   const tmpFile = path.join(os.tmpdir(), `autoqa-${run.id}.yaml`);
@@ -2311,6 +2342,28 @@ function executeLiveMidsceneRun(run, suite, modelConfig) {
   run.logs.push(`[${nowTime()}] 目标真机: ${run.deviceSerial}`);
   run.logs.push(`[${nowTime()}] 模型接口: ${env.MIDSCENE_MODEL_BASE_URL} | 模型: ${env.MIDSCENE_MODEL_NAME}`);
   run.logs.push(`[${nowTime()}] YAML 路径: ${tmpFile}`);
+
+  // 设备预检 + 唤醒常亮：无线调试在息屏后会被系统自动关闭，必须让屏幕保持亮着
+  const devicePrep = { previousTimeout: null };
+  try {
+    const store = readStore();
+    const record = findReusableDeviceSettings(store, run.deviceSerial) || {};
+    const online = await adb.isDeviceOnline(run.deviceSerial);
+    if (!online) {
+      run.logs.push(`[${nowTime()}] 设备不在线，尝试自动重连...`);
+      const reconnect = await adb.reconnectDevice(record);
+      if (reconnect.ok) {
+        run.logs.push(`[${nowTime()}] 已自动重连: ${reconnect.endpoint} (${reconnect.via})`);
+      } else {
+        run.logs.push(`[${nowTime()}] 自动重连失败: ${reconnect.message}`);
+      }
+    }
+    const prep = await adb.prepareDeviceForRun(run.deviceSerial);
+    devicePrep.previousTimeout = prep.previousTimeout;
+    run.logs.push(`[${nowTime()}] ${prep.message}`);
+  } catch (error) {
+    run.logs.push(`[${nowTime()}] 设备准备异常（继续执行）: ${error.message}`);
+  }
 
   const child = spawn(node22, [midsceneBin, tmpFile], {
     env,
@@ -2372,6 +2425,10 @@ function executeLiveMidsceneRun(run, suite, modelConfig) {
     try {
       fs.unlinkSync(tmpFile);
     } catch {}
+    // 恢复设备息屏策略
+    adb
+      .restoreDeviceAfterRun(run.deviceSerial, devicePrep.previousTimeout)
+      .catch(() => {});
     const ok = !manuallyStopped && code === 0;
     run.durationMs = Date.now() - startedMs;
     run.finishedAt = new Date().toISOString();

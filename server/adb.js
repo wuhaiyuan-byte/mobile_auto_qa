@@ -430,6 +430,120 @@ async function pingHeartbeat(serial) {
   return res.ok;
 }
 
+/** 读取当前的息屏超时（毫秒），用于跑完测试后恢复。 */
+async function readScreenOffTimeout(serial) {
+  const res = await runAdb(
+    ['-s', String(serial), 'shell', 'settings', 'get', 'system', 'screen_off_timeout'],
+    { timeout: 6000 }
+  );
+  const value = parseInt(String(res.stdout || '').trim(), 10);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/**
+ * 跑测试前的设备准备。
+ *
+ * 关键背景：Android 的「无线调试」在息屏一段时间后会被系统自动关闭
+ * （部分机型默认开启「息屏后关闭无线调试」），表现为 adb 端口直接消失、设备变 offline。
+ * 只做 wifi_sleep_policy / deviceidle 并不能阻止它 —— 必须让屏幕保持亮着。
+ * 因此这里唤醒屏幕、解除锁屏并设置常亮，避免测试跑到一半设备自己掉线。
+ */
+async function prepareDeviceForRun(serial) {
+  const s = String(serial);
+  const actions = [];
+  const shell = async (label, args, timeout = 8000) => {
+    const res = await runAdb(['-s', s, 'shell', ...args], { timeout });
+    const output = `${res.stdout || ''}${res.stderr || ''}`;
+    const denied = /SecurityException|Permission denial|Unknown command|error:/i.test(output);
+    actions.push({ label, ok: res.ok && !denied, detail: denied ? output.trim().slice(0, 120) : '' });
+    return res.ok && !denied;
+  };
+
+  const previousTimeout = await readScreenOffTimeout(s);
+
+  await shell('唤醒屏幕', ['input', 'keyevent', 'KEYCODE_WAKEUP']);
+  await shell('解除锁屏', ['wm', 'dismiss-keyguard']);
+  await shell('充电时保持常亮', ['svc', 'power', 'stayon', 'true']);
+  await shell('延长息屏时间', ['settings', 'put', 'system', 'screen_off_timeout', '1800000']);
+  await shell('Wi-Fi 息屏不断连', ['settings', 'put', 'global', 'wifi_sleep_policy', '2']);
+  await shell('关闭 Doze', ['dumpsys', 'deviceidle', 'disable']);
+
+  // 确认屏幕确实是亮的（Android 上 mWakefulness 取值是 Awake / Asleep / Dozing）
+  const power = await runAdb(['-s', s, 'shell', 'dumpsys', 'power'], { timeout: 8000 });
+  const screenAwake = /mWakefulness=(Awake|true)/i.test(String(power.stdout || ''));
+
+  const failed = actions.filter((item) => !item.ok);
+  const parts = actions.map((item) => `${item.label}${item.ok ? ' ✓' : ' ✗'}`);
+  return {
+    ok: failed.length === 0,
+    screenAwake,
+    previousTimeout,
+    actions,
+    message:
+      `设备已就绪（${parts.join(' · ')}）` +
+      (screenAwake ? ' · 屏幕常亮 ✓' : ' · 屏幕未唤醒（可能需要手动解锁）'),
+  };
+}
+
+/** 测试结束后恢复设备的息屏策略。 */
+async function restoreDeviceAfterRun(serial, previousTimeout) {
+  const s = String(serial);
+  await runAdb(['-s', s, 'shell', 'svc', 'power', 'stayon', 'false'], { timeout: 6000 });
+  if (previousTimeout) {
+    await runAdb(
+      ['-s', s, 'shell', 'settings', 'put', 'system', 'screen_off_timeout', String(previousTimeout)],
+      { timeout: 6000 }
+    );
+  }
+  return { ok: true };
+}
+
+/**
+ * 设备掉线后自动重连。
+ * 先用记录里的 ip:port 直连；端口变了（手机重开无线调试会随机换端口）就用 mDNS 重新发现。
+ */
+async function reconnectDevice(record) {
+  if (!record) return { ok: false, message: '没有设备记录' };
+
+  if (record.ip && record.port) {
+    const direct = await connectWifi(record.ip, record.port);
+    if (direct.ok) {
+      return { ok: true, endpoint: `${record.ip}:${record.port}`, ip: record.ip, port: record.port, via: 'ip-port' };
+    }
+  }
+
+  const mdns = await listMdnsServices();
+  const services = (mdns.services || []).filter((item) => item.isConnectable);
+  const target =
+    services.find((item) => record.ip && item.ip === record.ip) ||
+    services.find((item) => record.mdnsInstance && item.instance === record.mdnsInstance);
+  if (target) {
+    const res = await connectWifi(target.ip, target.port);
+    if (res.ok) {
+      return {
+        ok: true,
+        endpoint: target.endpoint,
+        ip: target.ip,
+        port: target.port,
+        mdnsInstance: target.instance,
+        via: 'mdns',
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    message: '未找到该设备的无线调试端口 —— 手机可能已关闭「无线调试」或息屏后被系统自动关闭，请点亮解锁手机后重试',
+  };
+}
+
+/** 检查设备当前是否在线（online = adb state 为 device）。 */
+async function isDeviceOnline(serial) {
+  const live = await listLiveDevices();
+  if (!live.ok) return false;
+  return (live.devices || []).some((item) => item.serial === String(serial) && item.state === 'device');
+}
+
 module.exports = {
   ADB_BIN,
   checkAdbInstalled,
@@ -446,5 +560,10 @@ module.exports = {
   getDeviceInfo,
   setKeepAlive,
   pingHeartbeat,
+  prepareDeviceForRun,
+  restoreDeviceAfterRun,
+  reconnectDevice,
+  isDeviceOnline,
+  readScreenOffTimeout,
   generateDemoScreenSvg,
 };
