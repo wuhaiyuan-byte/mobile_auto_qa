@@ -1878,15 +1878,16 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
     // 按前端请求的预览宽度下发 WDA 的 MJPEG 缩放比例 ——
     // 前端要 480px 就给 480px 对应的缩放，别默认传半分辨率（白白多传一倍像素）。
     // WDA 的 MJPEG 参数是 session 级的，所以每次建流都要重新下发。
+    //
+    // ⚠ 必须**等参数生效再开流**：MJPEG 服务是按 session 当时的缩放设置启动的，
+    //   参数还没落地就开流的话，前几帧（甚至整流）都是全分辨率。
     const reqWidth = Math.max(240, Math.min(1280, Number(req.query.w) || 480));
-    (async () => {
-      try {
-        const sess = await iosWda.ensureWdaSession(host, wdaPort);
-        await iosWda.applyMjpegSettings(host, wdaPort, sess.sessionId, sess.width, sess.height, reqWidth);
-      } catch {
-        /* 参数没下发成功也不影响流本身 */
-      }
-    })();
+    try {
+      const sess = await iosWda.ensureWdaSession(host, wdaPort);
+      await iosWda.applyMjpegSettings(host, wdaPort, sess.sessionId, sess.width, sess.height, reqWidth);
+    } catch {
+      /* 参数没下发成功也不影响流本身 */
+    }
 
     res.writeHead(200, {
       'Content-Type': 'multipart/x-mixed-replace; boundary=frame',

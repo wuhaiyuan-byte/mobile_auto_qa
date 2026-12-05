@@ -175,10 +175,11 @@ async function applyMjpegSettings(host, wdaPort, sessionId, deviceWidth, deviceH
   const quality = 25;
 
   // 节流：设备列表接口每 5 秒轮询一次，每次都下发设置会白白打 WDA。
-  // 参数没变就跳过；变了（换了预览宽度）立刻生效。
+  // 参数**完全没变**才跳过；换了预览宽度必须立刻生效（不等 30 秒）。
   const key = `${host}:${wdaPort}:${sessionId}`;
   const prev = mjpegSettingsState.get(key);
-  if (prev && prev.quality === quality && prev.ratio === ratio && Date.now() - prev.at < 30000) {
+  const sameParams = prev && prev.quality === quality && prev.ratio === ratio;
+  if (sameParams && Date.now() - prev.at < 30000) {
     return { ok: true, skipped: true };
   }
   mjpegSettingsState.set(key, { quality, ratio, at: Date.now() });
