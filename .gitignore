@@ -6,3 +6,4 @@ data/store.json
 .DS_Store
 .env
 .runtime/
+.review/

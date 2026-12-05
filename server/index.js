@@ -1839,6 +1839,316 @@ async function executeDemoRun(run, suite, modelConfig) {
 
 const MIDSCENE_REPORT_DIR = path.join(__dirname, '..', '.runtime', 'midscene', 'midscene_run', 'report');
 
+/**
+ * 解析 Midscene 官方 HTML 报告，抽取「真实执行轨迹」：
+ * 画面节点（手机截图）+ 动作节点（AI 真实执行的动作）。
+ * Planning 节点被丢弃，避免把推理过程暴露给业务读者。
+ */
+function readMidsceneFlow(reportFilename) {
+  const safeName = path.basename(reportFilename || '');
+  if (!safeName.endsWith('.html')) return null;
+  const fullPath = path.join(MIDSCENE_REPORT_DIR, safeName);
+  if (!fs.existsSync(fullPath)) return null;
+
+  const html = fs.readFileSync(fullPath, 'utf8');
+  const imageMap = new Map();
+  const imagePattern = /<script[^>]*type="midscene-image"[^>]*data-id="([^"]+)"[^>]*>([\s\S]*?)<\/script>/gi;
+  let imageMatch;
+  while ((imageMatch = imagePattern.exec(html))) {
+    imageMap.set(imageMatch[1], imageMatch[2].trim());
+  }
+
+  const dumpPattern = /<script type="midscene_web_dump"[^>]*>([\s\S]*?)<\/script>/gi;
+  const nodes = [];
+  let lastScreenId = null;
+  let semanticIndex = 0;
+  let dumpMatch;
+  while ((dumpMatch = dumpPattern.exec(html))) {
+    let dump;
+    try {
+      dump = JSON.parse(dumpMatch[1]);
+    } catch {
+      continue;
+    }
+    for (const execution of dump.executions || []) {
+      let plannedAction = null;
+      for (const task of execution.tasks || []) {
+        // Planning 节点本身不对读者暴露，但它产出了「真正被执行的动作」，
+        // 需要保留给随后的真实执行节点使用。
+        if (task.type === 'Planning') {
+          const planned = Array.isArray(task.output?.actions) ? task.output.actions[0] : null;
+          if (planned) {
+            plannedAction = {
+              type: planned.type || 'Act',
+              description:
+                planned.param?.locate?.description || planned.param?.description || '',
+              log: planned.log || '',
+            };
+          }
+          continue;
+        }
+        const taskName = task.param?.dataDemand || task.param?.prompt || execution.name || task.type || 'AI 执行';
+        const beforeImage = task.uiContext?.screenshot;
+        if (beforeImage?.id && beforeImage.id !== lastScreenId && nodes[nodes.length - 1]?.kind !== 'screen') {
+          nodes.push({
+            kind: 'screen',
+            title: '业务画面',
+            screenshot: imageMap.get(beforeImage.id) || null,
+            capturedAt: beforeImage.capturedAt || task.timing?.start || null,
+          });
+          lastScreenId = beforeImage.id;
+        }
+
+        const action =
+          plannedAction?.description ||
+          plannedAction?.log ||
+          task.log?.userQuery?.action ||
+          task.log?.userQuery?.prompt ||
+          task.param?.userInstruction ||
+          task.param?.prompt ||
+          task.param?.locate?.prompt ||
+          taskName;
+        const locatedPixelResult = task.param?.locatedPixelResult || task.param?.locate?.locatedPixelResult || task.param?.locate?.locatedPixelResult;
+        nodes.push({
+          kind: 'action',
+          title: task.type === 'Insight' ? 'AI 观察与判断' : 'AI 执行动作',
+          action,
+          actionType: plannedAction?.type || null,
+          result: task.output ?? task.log?.data ?? task.log?.formatResponse?.data ?? null,
+          thought: task.thought || task.log?.taskInfo?.rawAssistantOutput?.rawValue?.content || task.log?.taskInfo?.rawAssistantOutput || null,
+          status: task.status === 'failed' || task.log?.error ? 'failed' : 'passed',
+          durationMs: task.timing?.cost || task.log?.taskInfo?.durationMs || null,
+          model: task.log?.usage?.model_name || task.log?.usage?.response_model_name || null,
+          type: task.type || task.subType || 'AI',
+          semanticIndex: semanticIndex++,
+          coordinates: locatedPixelResult?.center || null,
+          rect: locatedPixelResult?.rect || null,
+        });
+
+        for (const record of task.recorder || []) {
+          const screenshot = record.screenshot;
+          if (!screenshot?.id) continue;
+          if (screenshot.id === lastScreenId) continue;
+          nodes.push({
+            kind: 'screen',
+            title: '业务画面',
+            screenshot: imageMap.get(screenshot.id) || null,
+            capturedAt: screenshot.capturedAt || record.ts || null,
+          });
+          lastScreenId = screenshot.id;
+        }
+      }
+    }
+  }
+
+  return { filename: safeName, nodes };
+}
+
+/**
+ * 把「画面 / 动作」原始轨迹合并成「业务步骤」。
+ * 规则：连续多个动作若没有产生新画面，合并为同一个业务步骤（例如连续上滑、滑动 + 观察）。
+ * 每个业务步骤 = 一个真实动作组，因此 Step 编号与业务动作天然一一对应。
+ */
+function buildBusinessSteps(nodes) {
+  const screens = [];
+  const steps = [];
+  let current = -1;
+  let pending = [];
+
+  const pushScreen = (node) => {
+    screens.push({
+      index: screens.length,
+      title: `画面 ${screens.length + 1}`,
+      screenshot: node.screenshot || null,
+      capturedAt: node.capturedAt || null,
+    });
+    return screens.length - 1;
+  };
+
+  const buildStep = (from, to, actions) => {
+    const durationMs = actions.reduce((sum, item) => sum + (item.durationMs || 0), 0) || null;
+    const failed = actions.some((item) => item.status === 'failed');
+    const raw = actions
+      .map((item) => String(item.action || '').trim())
+      .filter(Boolean)
+      .join(' → ');
+    const actionType = actions.find((item) => item.actionType)?.actionType || null;
+    let result = null;
+    for (let i = actions.length - 1; i >= 0; i -= 1) {
+      const value = actions[i].result;
+      if (value === null || value === undefined || value === '') continue;
+      if (typeof value === 'string') {
+        result = value.trim();
+      } else {
+        try {
+          result = JSON.stringify(value);
+        } catch {
+          result = String(value);
+        }
+      }
+      break;
+    }
+    if (result && result.length > 160) result = `${result.slice(0, 160)}…`;
+    return {
+      index: steps.length,
+      from,
+      to,
+      status: failed ? 'failed' : 'passed',
+      durationMs,
+      actionCount: actions.length,
+      actionType,
+      raw,
+      result,
+      title: null,
+      description: null,
+    };
+  };
+
+  for (const node of nodes) {
+    if (node.kind === 'screen') {
+      if (current === -1) {
+        current = pushScreen(node);
+        continue;
+      }
+      if (pending.length) {
+        steps.push(buildStep(current, screens.length, pending));
+        pending = [];
+      }
+      current = pushScreen(node);
+      continue;
+    }
+    pending.push(node);
+  }
+  if (pending.length) {
+    steps.push(buildStep(current, current, pending));
+  }
+
+  return { screens, steps };
+}
+
+/** 读取持久化在 store.json 里的业务语意整理结果（服务重启后依然保留）。 */
+function loadReportSemantics(filename) {
+  const store = readStore();
+  return store.reportSemantics?.[filename] || null;
+}
+
+/** 持久化业务语意整理结果，并同步写回报告记录，供后续导出使用。 */
+function saveReportSemantics(filename, payload) {
+  const store = readStore();
+  store.reportSemantics = store.reportSemantics || {};
+  store.reportSemantics[filename] = payload;
+  const report = (store.reports || []).find((item) => String(item.midsceneReportUrl || '').endsWith(filename));
+  if (report) report.businessSteps = payload.steps || [];
+  writeStore(store);
+}
+
+function extractJsonArray(text) {
+  const raw = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '');
+  const start = raw.indexOf('[');
+  const end = raw.lastIndexOf(']');
+  if (start < 0 || end <= start) throw new Error('模型未返回有效的动作摘要');
+  return JSON.parse(raw.slice(start, end + 1));
+}
+
+const SEMANTIC_SYSTEM_PROMPT = [
+  '你是移动端测试报告编辑，负责把 AI 测试引擎的真实执行轨迹改写成产品、测试和业务人员都能读懂的中文业务步骤。',
+  '严格只返回 JSON 数组，不要输出任何解释文字。',
+  '每个输入项都要输出一项，index 必须原样保留，不能新增或合并 index。',
+  'raw 字段是 AI 真实点击或输入的目标元素描述（通常是英文），请据此判断用户在做什么。',
+  'title：一句话业务动作，动词开头（进入 / 打开 / 点击 / 切换 / 查看 / 输入 / 返回 / 确认 / 校验），不超过 14 个汉字。',
+  'description：补充说明用户实际完成了什么，不超过 18 个汉字，不要重复 title。',
+  'result：一句话结果（页面是否正常、是否找到目标、内容是否符合预期），不超过 16 个汉字；没有任何依据时返回空字符串。',
+  '必须隐藏技术信息：不要出现 Planning、Locate、Action Space、坐标、模型、重试、截图、swipe、scroll 等词。',
+  '滑动、滚动、连续上滑等底层动作要改写成「继续浏览页面内容」或「浏览到底部」。',
+  '不要编造输入中没有的信息。',
+].join('\n');
+
+app.post('/api/midscene-reports/:filename/semantics', async (req, res) => {
+  const flow = readMidsceneFlow(req.params.filename);
+  if (!flow) return res.status(404).json({ error: 'Midscene flow not found' });
+
+  const { steps } = buildBusinessSteps(flow.nodes);
+  const force = req.body?.force === true || String(req.query.force || '') === '1';
+
+  if (!force) {
+    const existing = loadReportSemantics(flow.filename);
+    if (existing?.steps?.length === steps.length) {
+      return res.json({ summaries: existing.steps, updatedAt: existing.updatedAt });
+    }
+  }
+
+  if (!steps.length) {
+    const payload = { updatedAt: new Date().toISOString(), steps: [] };
+    saveReportSemantics(flow.filename, payload);
+    return res.json({ summaries: [] });
+  }
+
+  const store = readStore();
+  const model = store.modelConfig?.insight?.enabled
+    ? store.modelConfig.insight
+    : store.modelConfig?.defaultModel;
+  if (!model?.baseUrl || !model?.apiKey || !model?.modelName) {
+    return res.status(400).json({ error: '尚未配置模型，无法整理业务动作', summaries: [] });
+  }
+
+  const payload = steps.map((step) => ({
+    index: step.index,
+    from: step.from,
+    to: step.to,
+    status: step.status,
+    durationMs: step.durationMs,
+    actionCount: step.actionCount,
+    actionType: step.actionType,
+    raw: step.raw,
+    result: step.result,
+  }));
+
+  try {
+    const response = await postJsonIpv4(
+      normalizeChatEndpoint(model.baseUrl),
+      { Authorization: `Bearer ${model.apiKey}` },
+      {
+        model: model.modelName,
+        enable_thinking: false,
+        temperature: 0.1,
+        max_tokens: Math.min(4096, Math.max(1024, payload.length * 120)),
+        messages: [
+          { role: 'system', content: SEMANTIC_SYSTEM_PROMPT },
+          {
+            role: 'user',
+            content: `请批量整理以下 ${payload.length} 个真实执行步骤的业务语义。\n${JSON.stringify(payload)}`,
+          },
+        ],
+      },
+      45000
+    );
+    const data = JSON.parse(response.text);
+    const content = data?.choices?.[0]?.message?.content || '';
+    const parsed = extractJsonArray(content);
+    const byIndex = new Map();
+    for (const item of parsed) {
+      if (!Number.isInteger(item?.index)) continue;
+      byIndex.set(item.index, {
+        index: item.index,
+        title: String(item.title || '').trim(),
+        description: String(item.description || '').trim(),
+        result: String(item.result || '').trim(),
+      });
+    }
+    const summaries = steps.map((step) => ({
+      index: step.index,
+      title: byIndex.get(step.index)?.title || '',
+      description: byIndex.get(step.index)?.description || '',
+      result: byIndex.get(step.index)?.result || '',
+    }));
+    const saved = { updatedAt: new Date().toISOString(), steps: summaries };
+    saveReportSemantics(flow.filename, saved);
+    return res.json({ summaries, updatedAt: saved.updatedAt });
+  } catch (error) {
+    return res.status(502).json({ error: `动作语意整理失败: ${error.message}` });
+  }
+});
+
 function findMidsceneReportFilename(logs, startedMs) {
   for (let i = logs.length - 1; i >= 0; i--) {
     const m = logs[i].match(/report:\s*([^\s]+\.html)/i);
@@ -2112,6 +2422,30 @@ app.get('/api/midscene-reports/:filename', (req, res) => {
   if (!fs.existsSync(fullPath)) return res.status(404).send('Midscene report not found');
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   return res.sendFile(fullPath);
+});
+
+app.get('/api/midscene-reports/:filename/flow', (req, res) => {
+  const flow = readMidsceneFlow(req.params.filename);
+  if (!flow) return res.status(404).json({ error: 'Midscene flow not found' });
+  const { screens, steps } = buildBusinessSteps(flow.nodes);
+  const semantics = loadReportSemantics(flow.filename);
+  const summaryMap = new Map((semantics?.steps || []).map((item) => [item.index, item]));
+  const mergedSteps = steps.map((step) => {
+    const summary = summaryMap.get(step.index);
+    return {
+      ...step,
+      title: summary?.title || '',
+      description: summary?.description || '',
+      businessResult: summary?.result || '',
+    };
+  });
+  return res.json({
+    filename: flow.filename,
+    screens,
+    steps: mergedSteps,
+    hasSemantics: Boolean(semantics?.steps?.length),
+    semanticsUpdatedAt: semantics?.updatedAt || null,
+  });
 });
 
 // ==================== REPORTS ====================

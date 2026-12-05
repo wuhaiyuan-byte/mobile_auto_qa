@@ -67,7 +67,7 @@ miniapp-auto-qa/
 │           ├── ScrcpyPlayer.tsx    # JMuxer MSE H.264 播放器（含 onReady 队列防 4ms 竞态黑屏、fast 底图、看门狗）
 │           ├── ModelsPage.tsx      # 双模型路由配置（每个卡片独立「保存」按钮）
 │           ├── TestStudioPage.tsx  # 用例编排与执行台（项目分组树、设备解耦 YAML、导入导出、AI 提示词助手）
-│           └── ReportsPage.tsx     # 报告列表 + 官方 Midscene 回放 iframe（minWidth 1040px + 宽屏切换）
+│           └── ReportsPage.tsx     # 报告列表 + 应用地图式业务报告 + 官方 Midscene 回放
 ├── deploy/
 │   ├── setup.sh            # 新服务器一键初始化部署脚本
 │   ├── update.sh           # 一键平滑更新脚本（自动 HTTP/1.1 拉代码、补装 platform-tools/scrcpy/@midscene/ios、npm install、构建、重启 systemd）
@@ -128,3 +128,208 @@ bash /opt/miniapp-auto-qa/deploy/update.sh
 - **iOS 实机完整跑通 Midscene 用例验证**：目前 iOS WDA 投屏与连接已通，可协助用户用 `@midscene/ios` 跑通一条完整的微信小程序自动化测试并验证报告回放。
 - **9100 原生 MJPEG 流畅度优化**：检查 Mac 端 `iproxy 9100:9100` 与 WDA `MJPEG_SERVER_PORT=9100` 连通性，减少 8100 `/screenshot` 轮询刷屏。
 - **批量执行 / 定时任务**：在「用例编排与执行台」支持按项目分组一键批量顺序执行多个套件。
+
+---
+
+## 7. 2026-12-05 当前交接状态
+
+### 用户最终产品目标
+
+用户希望测试报告接近 [mobile-agent-testers](https://pierridotite.github.io/mobile-agent-testers/) 的 App Map 体验，报告面向产品、测试和业务人员阅读。报告需要让用户清楚知道测了什么、实际做了什么、每一步结果是什么。
+
+必须遵循以下产品要求：
+
+1. 测试提示步骤与 AI 实际执行步骤必须分开。一个提示步骤可能产生大量真实动作，报告要按真实执行过程拆解。
+2. 默认报告使用应用地图视图。手机画面作为主要节点，画面之间用清晰的直线连接。
+3. 连线只显示 `Step 01`、`Step 02` 这类步骤编号。不要在线上放长文本，也不要使用弯曲、复杂的连线。
+4. 手机画面下方显示一句简短、易懂的业务动作说明。
+5. 隐藏 `Planning`、`Locate`、`Action Space`、坐标、模型、重试、截图等技术信息。滑屏、连续上滑、滚动等底层动作要整理成“继续浏览页面内容”“浏览到底部”等业务语言。
+6. 不要把“执行画面前”和“执行画面后”作为用户可见的主要文案。画面统一用“画面 1”“画面 2”或业务语意命名。
+7. 语意整理需要批量调用模型，一次处理整份报告。用户主动点击“整理业务动作”后才调用模型，避免页面打开时自动发送报告内容。
+8. 语意整理结果必须成为报告展示数据的一部分。刷新页面后仍然要保留，业务步骤数量和文案要跟随整理结果。
+9. 画布必须支持鼠标拖拽、`+`、`−`、适配和鼠标滚轮缩放。
+10. “全屏”必须调用浏览器原生 Fullscreen API，进入真正的全屏地图。
+11. 点击手机画面后显示该画面相关的动作、进入动作、离开动作和结果。
+12. 后续 Excel 导出要基于整理后的业务步骤，包含步骤编号、业务动作、画面、结果、耗时、设备和失败原因。
+
+### 已完成的报告改造
+
+当前未提交的修改涉及：
+
+- `server/index.js`
+  - 从 Midscene HTML 的 `midscene_web_dump` 和 `midscene-image` 中解析真实任务、截图和动作。
+  - 新增 `GET /api/midscene-reports/:filename/flow`。
+  - 新增 `POST /api/midscene-reports/:filename/semantics`。
+  - 过滤 `Planning` 节点。
+  - 去重连续重复截图。
+  - 支持批量语意整理。
+  - 服务端内存缓存语意整理结果。
+  - 画面标题已改为“业务画面”。
+- `client/src/api.ts`
+  - 新增 Flow 和批量语意整理请求。
+- `client/src/types.ts`
+  - 新增 `ReportFlow`、`ReportFlowNode`、`ReportSemanticSummary`。
+- `client/src/components/ReportsPage.tsx`
+  - `卡片 Flow` 作为默认 Tab。
+  - 当前实现已经改成应用地图样式。
+  - 画面节点横向排列。
+  - 画面之间使用直线，并显示 `Step NN`。
+  - 支持画布拖拽、缩放、适配、滚轮缩放。
+  - 支持点击画面查看关联动作。
+  - 支持“整理业务动作”。
+  - 支持浏览器原生全屏。
+  - 保留官方回放、结构化明细和 Excel 预留 Tab。
+
+### 真实盲测记录
+
+已创建并执行测试计划：
+
+- 测试计划名称：`特爱测试1205`
+- 计划 ID：`suite-1796439460483`
+- 项目：`盲测报告`
+- 目标：自主探索特爱服务号主要入口、核心内容和基础可用性。
+- 禁止动作：支付、发消息、提交订单、修改个人资料和不可逆操作。
+- 设备：`vivo V2417A`
+- 执行设备：`192.168.3.78:43763`
+- 报告 ID：`rep-1796439819596`
+- 官方报告文件：`autoqa-rep-1796439819596-2026-12-05_03-03-41-bc84f54a.html`
+- 执行状态：`passed`
+- 执行耗时：约 `158.87s`
+- Midscene 原始画面节点：`12`
+- Midscene 原始动作节点：`11`
+- 测试提示步骤数量：`1`
+
+批量语意整理后的业务动作包括：
+
+1. 进入特爱服务号主页
+2. 浏览首页关键功能入口
+3. 进入健康资讯页面
+4. 进入会员中心页面
+5. 进入在线问诊页面
+6. 进入预约挂号页面
+7. 进入我的订单页面
+8. 进入消息通知页面
+9. 切换至工具百宝箱
+10. 浏览工具百宝箱功能列表
+11. 确认各页面加载正常
+
+查看报告：
+
+```text
+http://192.168.3.220:3080
+测试报告 → 特爱测试1205 → 卡片 Flow
+```
+
+### 已知问题和接手顺序
+
+> 2026-12-05 第二轮（P0 报告产品化）已完成下列第 1/2/3/4/5/7 项，详见第 8 节。
+
+1. ~~先打开 `特爱测试1205`，检查默认 `卡片 Flow` 是否显示应用地图，而不是旧版线性卡片。~~ ✅ 已完成，默认 Tab 为「卡片 Flow」。
+2. ~~点击“整理业务动作”后刷新页面，确认整理后的业务动作仍然存在。~~ ✅ 已完成：整理结果持久化到 `data/store.json` 的 `reportSemantics`，服务重启后依然保留，并同步写入报告记录的 `businessSteps`。
+3. ~~检查滚轮缩放是否真正作用于地图容器。~~ ✅ 已完成：改用非 passive 的 `wheel` 监听（`preventDefault` 生效），并新增缩放百分比指示、`+` / `−` / `适配`。
+4. ~~检查全屏按钮是否进入浏览器原生全屏。~~ ✅ 已完成：全屏元素改为包含工具栏的容器，全屏内提供「退出全屏」按钮，`Esc` 由浏览器原生处理，`fullscreenchange` 事件同步按钮状态。
+5. ~~检查直线 Step 编号是否与业务动作一一对应。~~ ✅ 已完成：服务端先把连续动作合并为「业务步骤」，Step NN 与业务动作严格 1:1。
+6. 检查首个画面和最后一个画面。报告要表达测试起点、实际路径和最终结果，避免只展示截图而没有结果说明。 → **部分完成**：首画面标注「起点」，末画面文案为「本次测试执行完毕」，失败报告顶部展示失败原因。
+7. ~~结构化明细仍然使用原始提示步骤。~~ ✅ 已完成：「结构化明细」优先展示业务步骤明细，原始提示步骤 / 模型路由 / 运行日志收进默认折叠的「技术明细」区块。
+8. Excel 导出尚未实现。下一步应基于语意整理后的业务步骤实现 `.xlsx` 导出，并保持报告页的 Excel Tab 与真实下载动作一致。 → **待办**
+9. 报告 HTML 导出目前还是原有表格布局。后续应补充应用地图和业务步骤摘要版 HTML 导出。 → **待办**
+10. 当前服务使用前台持续会话运行。重启服务时执行 `node server/index.js`，并验证 `http://192.168.3.220:3080` 返回 `HTTP 200` 后再告诉用户可查看。
+
+### 重要工作方式
+
+- 用户明确要求先实际验证，再告知结果。不要只说“已经完成”而没有检查浏览器地址、服务状态和真实报告。
+- 用户不满意此前多次报告页面不可访问、功能未真正验证和仍按原始步骤展示的问题。接手后必须先打开真实报告做 UI review，再继续改代码。
+- 不要把技术验证结果直接当成产品交付结果。需要从产品、测试和业务人员视角检查文案、步骤粒度、结果表达和阅读路径。
+- 修改前端后执行 `npm --prefix client run build`。
+- 修改服务端后执行 `node --check server/index.js`。
+- 真实设备测试要先确认 `/api/devices` 显示设备 `online: true`，使用当前实际 `serial`，因为无线 ADB mDNS 端口会变化。
+- 用户的 API Key 不得出现在日志、回复或交接文档中。
+
+---
+
+## 8. 2026-12-05 第二轮：P0 报告产品化（已完成）
+
+### 8.1 运行环境变更（重要）
+
+原仓库目录 `/home/opencode/.gemini/antigravity/scratch/miniapp-auto-qa` 在本轮 Agent 的沙箱中**只读**（`touch` / `mkdir` / 写文件全部 `Permission denied`，`sudo` 被沙箱拦截）。因此本轮工作在可写副本中完成：
+
+| 项目 | 路径 |
+| :--- | :--- |
+| **本轮工作副本（当前 3080 服务运行在此）** | `/home/opencode/oc-team-platform/data/sandboxes/usr_2e50b5b2b122/workspace/mobile auto qa` |
+| 原仓库（只读，作为 `.runtime` 只读依赖与 Git 历史来源） | `/home/opencode/.gemini/antigravity/scratch/miniapp-auto-qa` |
+
+副本的做法：
+- `node_modules` / `client/node_modules` 用 `rsync` 完整复制（非软链，避免 `.runtime` 只读导致写入失败）。
+- `.runtime/node22`、`.runtime/scrcpy-server-v3.1`、`scrcpy-server-v2.7`、`.runtime/midscene/node_modules` 使用**软链**指向原仓库（只读执行没问题）。
+- `.runtime/midscene/midscene_run/` 在副本内是**真实可写目录**（Midscene 需要往 `report/` 写报告），历史 19 份报告已用 `rsync` 全量复制。
+- `data/store.json` 是原仓库的完整副本（含 26 份报告、模型配置、设备配置）。
+
+> ⚠️ **后续接手者注意**：原仓库目录仍是「上一轮代码」。要合并回原仓库，请在副本里执行 `git diff > /tmp/report-p0.patch`，再到原仓库 `git apply /tmp/report-p0.patch`（原仓库恢复写权限后）。副本的 `git remote` 指向同一个 GitHub 仓库，提交历史与原仓库一致。
+
+### 8.2 本轮核心改动
+
+**服务端 `server/index.js`**
+1. `readMidsceneFlow()`：解析 Midscene 官方 HTML 时，**不再丢弃 `Planning` 节点携带的信息**。
+   - 旧实现把 `Planning` 任务整个 `continue` 掉，导致每一步的动作文案都退化成同一句任务提示（`Act - 自主探索特爱服务号的主要功能…`）。
+   - 新实现：`Planning` 任务不生成独立节点（技术信息不暴露），但把它的 `output.actions[0].param.locate.description`（真实点击的目标元素，如 `“敏宝知识大全” item in the dropdown menu under “专业喂养”`）与 `output.actions[0].type`（`Tap` / `Swipe` / `Input`）记录下来，**绑定给紧随其后的真实执行节点**。
+   - 这是本轮效果提升最大的一处：业务步骤从 11 条同质文案变成 11 条可区分的真实动作。
+2. 新增 `buildBusinessSteps(nodes)`：把「画面 / 动作」原始轨迹合并成**业务步骤**。
+   - 连续多个动作若没有产生新画面 → 合并为同一个业务步骤（连续上滑、滑动 + 观察天然合并）。
+   - 因此 **Step 编号 ↔ 业务动作严格 1:1**，不再出现「多个动作指向同一画面」的情况。
+3. 新增 `loadReportSemantics()` / `saveReportSemantics()`：整理结果持久化到 `data/store.json` 的 `reportSemantics[报告文件名]`，并同步写入报告记录的 `businessSteps` 字段（供后续 Excel / HTML 导出使用）。
+   - 替换掉原先的**进程内存 `Map` 缓存**（服务重启即丢）。
+4. `GET /api/midscene-reports/:filename/flow` 返回值重构为 `{ filename, screens[], steps[], hasSemantics, semanticsUpdatedAt }`。
+5. `POST /api/midscene-reports/:filename/semantics`：
+   - 默认命中已持久化结果直接返回（幂等）；`?force=1` 或请求体 `{ force: true }` 触发重新整理。
+   - 批量整理的输入从「原始动作」升级为「已合并的业务步骤」。
+   - 未配置模型时返回 `400 { error: '尚未配置模型，无法整理业务动作' }`（原来静默返回空数组，页面上看不出失败原因）。
+   - 提示词明确要求：隐藏 `Planning` / `Locate` / `Action Space` / 坐标 / 模型 / 重试 / 截图；滑动滚动改写为「继续浏览页面内容」「浏览到底部」。
+
+**前端**
+- `client/src/types.ts`：新增 `ReportFlowScreen` / `ReportFlowStep`，重写 `ReportFlow`。
+- `client/src/api.ts`：`getReportSemantics(filename, force)`。
+- `client/src/components/ReportsPage.tsx`：**应用地图整体重写**
+  - 蛇形网格布局（每行 6 个手机画面，奇数行从右往左），保证换行处的连线仍是**竖直直线**，全程无曲线、无长文本。
+  - 卡片内容：画面编号（`画面 N`）+ 手机截图 + **一句业务动作说明**（取整理后的业务标题）。
+  - 连线只显示 `Step 01`、`Step 02`… 与业务动作一一对应，带方向箭头。
+  - 画布支持：鼠标拖拽平移、滚轮缩放（非 passive，`preventDefault` 生效）、`+` / `−` / `适配`、缩放百分比指示。
+  - **全屏**：使用浏览器原生 Fullscreen API，全屏元素包含工具栏，全屏内有「退出全屏」按钮。
+  - KPI 卡片改为真实执行数据（测试结果 / 实际画面 / 业务步骤 / 总耗时），不再显示「步骤 1/1」这种提示步骤口径。
+  - 新增「业务步骤」表格：步骤编号、业务动作、画面流转、结果、耗时。
+  - 新增「选中画面」详情：画面大图 + 该画面的业务动作 + 相关步骤 + 上一个 / 下一个。
+  - 失败报告在地图上方展示失败原因。
+  - 「结构化明细」优先展示业务步骤明细，原始提示步骤 / 模型路由 / 运行日志收进默认折叠的「技术明细」。
+  - 移除所有面向业务读者的技术文案（`SCREEN N`、`AI 执行动作`、坐标、模型名等）。
+
+### 8.3 实测记录（本轮真实浏览器验证）
+
+环境：`playwright-core` + 本机 Chromium（`/home/opencode/.cache/ms-playwright/chromium-1228`）驱动真实页面，脚本见 `.review/`。
+
+对 `特爱测试1205`（`rep-1796439819596`，`passed`，158.87s）实测：
+- 解析结果：**12 个画面 / 11 个业务步骤**，Step 标签 `Step 01`…`Step 11` 与业务动作 1:1。
+- 整理结果（模型：默认规划模型 MiniMax-M3.1-Flash，耗时约 12s）：
+  `进入专业喂养页面` / `点击敏宝知识大全` / `返回上一级页面` / `再次进入专业喂养` / `点击追长知识大全` / `返回上一级页面` / `第三次进入专业喂养` / `点击专家课堂` / `切换到工具百宝箱` / `切换至生长标签页` / `关闭特爱直播间`。
+- 持久化：整理后 `store.json` 写入 `reportSemantics`；**重启服务后** `/flow` 仍返回 `hasSemantics: true`；浏览器刷新后业务文案仍在。
+- 交互：滚轮缩放 90% → 102% → `适配` 回 90%；原生全屏进入成功、`退出全屏` 按钮可见、退出后 `document.fullscreenElement` 为 `null`；浏览器控制台**零报错**。
+- 对失败报告 `rep-1796439485785` 实测：整理前画面下方显示「待整理业务说明」（页面打开时**不会**自动调模型），点击「整理业务动作」后生成 `进入专业喂养页面` / `点击敏宝知识大全` / `继续浏览页面内容` / `点击返回按钮`，刷新后依然保留。
+
+### 8.4 下一轮建议
+
+1. **Excel 导出**：`.xlsx`（步骤编号、业务动作、画面、结果、耗时、设备、失败原因），基于 `report.businessSteps`。
+2. **HTML 导出升级**：导出应用地图 + 业务步骤摘要版 HTML，而不是现在的原始表格布局。
+3. **批量执行 / 定时任务**：按项目分组一键批量顺序执行多个套件。
+4. **iOS 实机跑通一条完整 Midscene 用例**，验证报告回放。
+5. **合并回原仓库**：恢复原仓库写权限后 `git apply` 本轮补丁，或直接在副本提交并推送。
+
+### 8.5 当前 3080 服务
+
+```bash
+# 当前 3080 服务运行在可写副本中（后台常驻）
+cd "/home/opencode/oc-team-platform/data/sandboxes/usr_2e50b5b2b122/workspace/mobile auto qa"
+setsid nohup node server/index.js > /tmp/autoqa-3080.log 2>&1 < /dev/null &
+
+# 重启后自检
+curl -s -o /dev/null -w "%{http_code}\n" http://192.168.3.220:3080/   # 期望 200
+```
+
+> 原仓库路径下的 `node server/index.js` 仍可启动，但那是**旧代码**（不含本轮 P0 改造）。

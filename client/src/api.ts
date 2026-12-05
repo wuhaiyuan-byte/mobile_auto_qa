@@ -5,6 +5,8 @@ import type {
   ModelConfig,
   SystemStatus,
   TestReport,
+  ReportFlow,
+  ReportSemanticSummary,
   TestSuite,
 } from './types';
 
@@ -233,6 +235,16 @@ export const api = {
     }),
 
   getReports: () => request<TestReport[]>('/api/reports'),
+
+  getReportFlow: (filename: string) =>
+    request<ReportFlow>(`/api/midscene-reports/${encodeURIComponent(filename)}/flow`),
+
+  getReportSemantics: (filename: string, force = false) =>
+    request<{ summaries: ReportSemanticSummary[]; updatedAt?: string; error?: string }>(
+      `/api/midscene-reports/${encodeURIComponent(filename)}/semantics${force ? '?force=1' : ''}`,
+      { method: 'POST' },
+      60000
+    ),
 
   deleteReport: (id: string) =>
     request<{ ok: boolean }>(`/api/reports/${encodeURIComponent(id)}`, { method: 'DELETE' }),

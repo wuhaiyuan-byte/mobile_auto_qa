@@ -143,3 +143,43 @@ export interface TestReport {
   steps: RunStepResult[];
   logs: string[];
 }
+
+export interface ReportFlowScreen {
+  index: number;
+  title: string;
+  screenshot?: string | null;
+  capturedAt?: number | null;
+}
+
+/**
+ * 业务步骤 = 一个真实动作组。测试提示步骤与 AI 实际执行步骤完全分离，
+ * Step 编号与业务动作一一对应。
+ */
+export interface ReportFlowStep {
+  index: number;
+  from: number;
+  to: number;
+  status: 'passed' | 'failed';
+  durationMs?: number | null;
+  actionCount: number;
+  raw: string;
+  result?: string | null;
+  title?: string;
+  description?: string;
+  businessResult?: string;
+}
+
+export interface ReportFlow {
+  filename: string;
+  screens: ReportFlowScreen[];
+  steps: ReportFlowStep[];
+  hasSemantics: boolean;
+  semanticsUpdatedAt?: string | null;
+}
+
+export interface ReportSemanticSummary {
+  index: number;
+  title: string;
+  description: string;
+  result?: string;
+}
