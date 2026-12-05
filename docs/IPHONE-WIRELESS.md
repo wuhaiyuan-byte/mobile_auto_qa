@@ -10,11 +10,35 @@ WebDriverAgent，之后 iPhone 和 Android 设备一样可以跑盲测、拍报�
 
 ## 一分钟上手
 
+### 新设备：注册新 iPhone（推荐）
+
+只需要一个文件 —— **`<UDID>.plist`（lockdown 配对记录）**：
+
+1. **拿到配对记录**
+   - 有 Mac：`python3 dump-pair-record.py <目录> <UDID>`
+   - 无 Mac：iPhone 插一次 USB 到任意 Linux 主机 → `sudo pymobiledevice3 lockdown pair`
+     → 手机点「信任此电脑」→ 记录自动存到 `~/.local/share/pymobiledevice3/<UDID>.plist`
+2. 平台 → **设备连接中心** → **新增测试设备** → **注册新 iPhone**
+3. 上传该 `.plist`（拖进去也行）
+4. 填 iPhone 的 Wi-Fi IP → **探测**
+5. 平台自动认出：设备名 / iOS 版本 / **WDA 包名** / **签名身份** / 开发团队
+6. **注册并连接** → 30~90 秒建隧道，iPhone 出现在设备列表里
+
+> 设备名、WDA 包名、签名身份都是**自动发现的**，不需要你填。
+> 哪怕新机签的是另一个 bundle id、另一张证书，平台也认得出来，
+> 并把「签名身份」显示出来让你确认签的是谁。
+
+### 已有设备：iPhone 无线连接
+
 1. **平台侧准备**（一次性，见下文「部署」）
 2. iPhone 上打开 **开发者模式**、**无线连接（EnableWifiConnections）**、**关掉自动锁屏**
 3. 平台 → **设备连接中心** → **新增测试设备** → **iPhone 无线连接**
 4. 扫描到设备 → 选中 → **建立无线连接**（30~90 秒）
 5. 连通后 iPhone 出现在设备列表里，和 Android 设备一样用
+
+### 已有 WDA 地址：iOS 已有 WDA 地址
+
+你在 Mac + Xcode 里已经跑起 WebDriverAgent 时，直接填 `IP:8100` 即可。
 
 ---
 
@@ -44,9 +68,10 @@ CoreDevice 隧道是唯一能到达设备回环的通路，所以「无线连接
 | 层 | 改动 |
 | :--- | :--- |
 | `server/iosWireless.js` | 新增。托管隧道进程、解析 WDA 地址、暴露连接生命周期 |
+| `server/iosRegister.js` | 新增。配对记录校验/安装 + 设备与 WDA 签名探测 |
 | `server/iosWda.js` | 支持 IPv6（`family: 4` → 按地址自适应）、`ios://` 序列号解析带方括号 |
-| `server/index.js` | 新增 5 个 API；Midscene YAML 的 `ios.wdaHost` 自动加方括号 |
-| `client/src/components/AddDeviceWizard.tsx` | 新增「iPhone 无线连接」入口 + 实时进度 |
+| `server/index.js` | 新增 7 个 API；Midscene YAML 的 `ios.wdaHost` 自动加方括号 |
+| `client/src/components/AddDeviceWizard.tsx` | 新增「iPhone 无线连接」+「注册新 iPhone」两个入口 |
 | `client/src/components/DevicesPage.tsx` | 设备列表里显示活跃的无线隧道会话，可一键断开 |
 | `deploy/setup.sh` | 新增第 7 步：装 pymobiledevice3、配对记录、avahi-utils |
 
@@ -70,6 +95,8 @@ IPv6 字面量在 URL 里必须写成 `[fd00::1]`，否则 `new URL()` 直接抛
 | `GET` | `/api/ios/wireless/status/:id` | 轮询进度 |
 | `GET` | `/api/ios/wireless/connections` | 列出所有会话 |
 | `POST` | `/api/ios/wireless/disconnect/:id` | 断开 |
+| `POST` | `/api/ios/register` | 校验并安装配对记录（`<UDID>.plist`） |
+| `GET` | `/api/ios/register/probe` | 探测设备信息与 WDA 签名 |
 
 建隧道要 30~90 秒，所以是「创建 + 轮询」而不是一个长连接。
 
