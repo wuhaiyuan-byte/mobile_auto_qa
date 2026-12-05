@@ -400,6 +400,94 @@ this.attachRecorderItem(task, screenshot, 'after-calling');
 
 ---
 
+## 10. 2026-12-05 第四轮：取屏速度瓶颈（已完成，含真机复测）
+
+### 10.1 问题
+
+用户指出「mpeg 和 h264 代码也是你这里控制的，可以先对传输速度检测」。实测发现**取屏是整个平台最大的性能瓶颈**。
+
+### 10.2 实测数据（vivo V2417A，Wi-Fi ADB）
+
+| 路径 | 修复前 | 修复后 |
+| :--- | :--- | :--- |
+| 裸 `adb exec-out screencap -p` | **1458ms/帧、2.7MB/帧**（0.7fps） | 不变（ADB 固有上限） |
+| 平台 `/screenshot` | 1452ms | 不变 |
+| 平台 `/screenshot?fast=1`（UI 底图） | **1366ms、2.8MB** | **1–4ms、56KB** |
+| MJPEG 流（屏幕活动时） | **0.2–2.3 fps** | **10.5 fps / 574KB/s** |
+| H.264 WebSocket（屏幕活动时） | 1 条消息（断流） | **12 消息/s / 89KB/s** |
+| **Midscene 动作前取屏** | 1566ms | **378ms** |
+| **Midscene 动作后快照** | **1540ms** | **80ms** |
+| 一次盲测总耗时 | 158.9s | **128.6s** |
+
+### 10.3 根因与修复
+
+**根因 1：Midscene 的 scrcpy 截图通道被写死关闭**
+
+`@midscene/android` 里 `DEFAULT_SCRCPY_CONFIG = { enabled: false, ... }`，
+于是 CLI/YAML 跑 Android 任务时每张截图都走 `adb exec-out screencap`（1.4s/帧、2.7MB/帧）。
+
+- 新增 `deploy/patch-midscene-scrcpy.js`（幂等）：把它改成 `enabled: true`。
+- **注意**：CLI 实际加载的是 **ESM 产物 `dist/es/430.mjs`**（`await import("@midscene/android")`），
+  只改 CJS 的 `dist/lib/*.js` **不生效**。补丁脚本会扫描 `dist/` 下所有产物。
+- `deploy/update.sh` 第 4.5 步在每次更新后自动重新应用（@midscene 升级后补丁会失效）。
+
+**根因 2：scrcpy jar 路径冲突**
+
+Midscene(`@yume-chan/scrcpy`) 与我们热池都用 `/data/local/tmp/scrcpy-server.jar`，版本还不同
+（它 v3.3.3 / 我们 v3.1）→ 两边互相覆盖 jar，一方的 scrcpy 起不来。
+→ 我们改用 `/data/local/tmp/autoqa-scrcpy-server.jar`（`server/scrcpyStream.js`）。
+
+**根因 3：热池会话会被后来的订阅者销毁**
+
+`subscribeScrcpyH264` 的快速路径条件不满足时（会话未 ready / 还没有 IDR / 参数不同），
+会 `cleanup()` 掉已有会话 → 同设备上的其它订阅者（例如常驻转码器）**直接断流**，
+表现为「截图缓存还能用（还在），但实时流一帧都不出」。
+→ 改为：**同设备只保留一个 scrcpy 会话，后来者一律挂到已有会话**（`server/scrcpyStream.js`）。
+
+**根因 4：没有常驻的 JPEG 转码器**
+
+`/screenshot?fast=1` 只在「有人开着 MJPEG 流」时才有缓存，否则退化成 1.4s 的 ADB 截图。
+→ 新增**每设备常驻的 H.264 → JPEG 转码器**（`server/scrcpyStream.js`）：
+`/screenshot?fast=1` 与所有 MJPEG 客户端共用它；设备在线时自动预热（`/api/devices` + 45s 心跳）。
+MJPEG 流也从「每客户端各起一个 ffmpeg」改为复用同一个转码器。
+
+**附带修掉的稳定性问题**
+
+- `server/index.js`：`EADDRINUSE` 改为**致命退出**。原来被 `uncaughtException` 吞掉，
+  进程假活、反复重启时越积越多（实测积累过 **18 个僵尸实例**互相抢端口）。
+- `start.sh` 重写：进程组独立（`setsid`）、`--daemon` 先停旧实例、
+  用 `ps + comm` 精确匹配 node 进程（`pgrep -f` 会误杀命令行里含同样字符串的 shell）。
+- `server/midsceneEnv.js`：Midscene 环境变量构造抽成共享模块，与本地 A/B 测试同源。
+
+### 10.4 真机复测（同一盲测计划 `特爱测试1205`）
+
+- 报告：`autoqa-rep-1796451050389-2026-12-05_06-10-53-add6447d.html`，状态 **passed**，耗时 **128.6s**（上次 158.9s）。
+- **空白/半渲染帧：0**（上次 3 个）。所有帧 217–337KB，灰度 std 全部 ≥ 44。
+- AI **不再误判「页面加载失败」**（上次因此丢掉了「工具百宝箱」一步）。
+- 真实执行路径（逐帧核对 contact sheet）：
+  微信桌面 → 服务号入口 → 服务号主页 → 文章《敏宝喂养的三大"弯路"千万别再走！》→ 返回 →
+  文章《敏宝冬季喂养与提升自护力攻略》→ 返回。**每一步的截图都与其文案对应**。
+- 仍有 **2 步未执行**（Step 04 点「文章」tab、Step 07 点「服务」tab）：
+  Locate 失败原因明确 —— *"there is no horizontal category bar with a tab labeled '文章' visible"*，
+  是**模型幻觉了不存在的 UI 元素**（文章里的「丁香妈妈」是广告 banner，被当成了页面元素）。
+  这是 AI 能力边界，**不是帧/平台问题**，报告里如实标为「未执行」。
+
+### 10.5 回归脚本
+
+`.review/` 下（已 gitignore）：
+
+| 脚本 | 用途 |
+| :--- | :--- |
+| `bench.cjs` | 四条取屏路径的耗时/体积/帧率基准 |
+| `bench-active.cjs` | 屏幕**活动时**的真实帧率（静止画面下 scrcpy 本来就少发帧） |
+| `ab-scrcpy.cjs` / `ab-timing.cjs` | Midscene 取屏路径 A/B（走 / 不走 scrcpy），从报告 `task.timing` 取每次取屏耗时 |
+| `frames.cjs` / `sheet.mjs` | 抽取全部截图 + 生成标注 contact sheet（人工核对画面） |
+| `loadtime.cjs` | 量化每次跳转的「动作后首帧是否空白、持续多久」 |
+| `verify-pairing.cjs` | 校验地图选中的每一帧都不是空白、步骤映射自洽 |
+| `review2.mjs` / `organize.mjs` / `check-preview.mjs` | 浏览器端回归（缩放/全屏/整理持久化/实时预览播放） |
+
+---
+
 ## 8. 2026-12-05 第二轮：P0 报告产品化（已完成）
 
 ### 8.1 运行环境变更（重要）
