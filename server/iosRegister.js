@@ -37,7 +37,7 @@ const REQUIRED_PAIR_FIELDS = [
 const USER_PAIR_DIR = path.join(os.homedir(), '.local', 'share', 'pymobiledevice3');
 const ROOT_PAIR_DIR = '/root/.local/share/pymobiledevice3';
 
-/** UDID 形如 00008020-001C181811A3002E（16 位十六进制 + 连字符） */
+/** UDID 形如 00008030-001122334455（16 位十六进制 + 连字符） */
 const UDID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}$/;
 
 function isUdid(value) {

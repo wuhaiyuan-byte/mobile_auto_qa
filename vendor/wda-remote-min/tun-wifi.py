@@ -23,7 +23,7 @@ from pymobiledevice3.remote.common import TunnelProtocol
 from pymobiledevice3.remote.module_imports import start_tunnel
 from pymobiledevice3.remote.tunnel_service import CoreDeviceTunnelProxy
 
-HOST = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("WDA_DEVICE_HOST", "192.168.3.40")
+HOST = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("WDA_DEVICE_HOST", "192.168.1.101")
 
 
 async def main():

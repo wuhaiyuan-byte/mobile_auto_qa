@@ -10,7 +10,7 @@ function isIosSerial(serial) {
 /**
  * 解析 ios:// 序列号。
  *
- * host 可能是 IPv4（192.168.3.40）、IPv6（fd00::1）、带方括号的 IPv6（[fd00::1]）
+ * host 可能是 IPv4（192.168.1.101）、IPv6（fd00::1）、带方括号的 IPv6（[fd00::1]）
  * —— 无线隧道给出的就是最后一种，所以这里必须能把方括号剥掉、
  * 让 Node 的 http.request 能正确识别为 IPv6 字面量。
  */

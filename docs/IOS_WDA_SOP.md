@@ -99,7 +99,7 @@ xcrun devicectl list devices | grep -i iphone
    ifconfig | grep "inet " | grep -v 127.0.0.1
    ```
 3. 打开 **AutoQA Studio → 设备连通中心 → 新增测试设备 → iOS 无线 WDA 连接**：
-   - **WDA 控制地址**：填 `<Mac的局域网IP>:8100`（例如 `192.168.3.227:8100`）
+   - **WDA 控制地址**：填 `<Mac的局域网IP>:8100`（例如 `192.168.1.103:8100`）
    - **实时投屏端口**：`9100`
    - 点击 **「检测并连接 iOS 设备」** → 确认添加即可开始投屏、点击与跑 Midscene 自动化。
 

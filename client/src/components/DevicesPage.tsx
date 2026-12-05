@@ -332,7 +332,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
       : `/api/devices/${encodeURIComponent(activeDevice.serial)}/screenshot?fast=1&t=${screenNonce}`
     : '';
 
-  const firstRealIp = devices.find((d) => d.mode !== 'demo' && d.ip)?.ip || '192.168.3.78';
+  const firstRealIp = devices.find((d) => d.mode !== 'demo' && d.ip)?.ip || '192.168.1.100';
 
   return (
     <div className="space-y-4">

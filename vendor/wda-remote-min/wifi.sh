@@ -18,7 +18,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # 默认沿用本机原方案的路径。
 PY="${WDA_PYTHON:-/home/opencode/.venvs/pymobiledevice3/bin/python}"
 PMD="${WDA_PMD:-/home/opencode/.venvs/pymobiledevice3/bin/pymobiledevice3}"
-HOST="${WDA_DEVICE_HOST:-192.168.3.40}"
+HOST="${WDA_DEVICE_HOST:-192.168.1.101}"
 BUNDLE="${WDA_XCTRUNNER:-com.wuhy.wda.runner.xctrunner}"
 
 cleanup() { kill $TUN_PID 2>/dev/null; }

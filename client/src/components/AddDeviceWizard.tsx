@@ -29,7 +29,7 @@ interface AddDeviceWizardProps {
 
 export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
   open,
-  defaultIp = '192.168.3.78',
+  defaultIp = '192.168.1.100',
   onClose,
   onDeviceAdded,
 }) => {
@@ -455,7 +455,7 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
     setErrorMsg('');
     const { ip, port } = parseHostPort(pairEndpoint, 0);
     if (!ip || !port) {
-      setErrorMsg('请按「IP:配对端口」格式填写，例如 192.168.3.78:37145');
+      setErrorMsg('请按「IP:配对端口」格式填写，例如 192.168.1.100:37145');
       return;
     }
     setBusy(true);
@@ -511,7 +511,7 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
     setErrorMsg('');
     const { ip, port } = parseHostPort(wifiEndpoint, 5555);
     if (!ip || !port) {
-      setErrorMsg('请按「IP:端口」格式填写，例如 192.168.3.78:46073');
+      setErrorMsg('请按「IP:端口」格式填写，例如 192.168.1.100:46073');
       return;
     }
     setBusy(true);
@@ -794,7 +794,7 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
                             type="text"
                             value={pairEndpoint}
                             onChange={(e) => setPairEndpoint(e.target.value)}
-                            placeholder="192.168.3.78:37145"
+                            placeholder="192.168.1.100:37145"
                             className="w-full px-3 py-2 text-sm font-mono border border-zinc-300 rounded-md focus:outline-none focus:border-zinc-950"
                             required
                           />
@@ -866,7 +866,7 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
                       type="text"
                       value={wifiEndpoint}
                       onChange={(e) => setWifiEndpoint(e.target.value)}
-                      placeholder="192.168.3.78:46073"
+                      placeholder="192.168.1.100:46073"
                       className="w-full px-3 py-2 text-sm font-mono border border-zinc-300 rounded-md focus:outline-none focus:border-zinc-950"
                       required
                     />
@@ -974,7 +974,7 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
                           点击选择，或把文件拖到这里
                         </div>
                         <div className="text-[11px] text-zinc-400 mt-1 font-mono">
-                          例：00008020-001C181811A3002E.plist
+                          例：00008030-001122334455.plist
                         </div>
                         <input
                           type="file"
@@ -1052,7 +1052,7 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
                       <input
                         value={regHost}
                         onChange={(e) => setRegHost(e.target.value)}
-                        placeholder="例如 192.168.3.40"
+                        placeholder="例如 192.168.1.101"
                         className="flex-1 px-3 py-2 text-xs font-mono border border-zinc-300 rounded-md focus:outline-none focus:border-zinc-950"
                       />
                       <button

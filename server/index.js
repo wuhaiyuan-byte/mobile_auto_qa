@@ -427,7 +427,10 @@ app.get('/api/devices', async (_req, res) => {
   }
 
   // Filter out devices the user explicitly deleted (until they explicitly re-add via wizard)
-  const dismissedSet = new Set(store.dismissedDevices || []);
+  // 用 Array.isArray 兜一层：这个字段是数组，但历史数据/外部编辑可能写成对象，
+  // 而 new Set(对象) 会抛「object is not iterable」把整个设备列表接口带崩。
+  const dismissedList = Array.isArray(store.dismissedDevices) ? store.dismissedDevices : [];
+  const dismissedSet = new Set(dismissedList);
   const visibleLive = dedupedLive.filter((d) => {
     const canon = getCanonicalKey(d.serial);
     return !dismissedSet.has(d.serial) && !dismissedSet.has(canon);
@@ -984,7 +987,7 @@ app.post('/api/devices/connect-ios', async (req, res) => {
     deviceName,
     productType,
   } = req.body || {};
-  // host 可能是 IPv4（192.168.3.40）、IPv6 字面量（fd00::1 或 [fd00::1]）。
+  // host 可能是 IPv4（192.168.1.101）、IPv6 字面量（fd00::1 或 [fd00::1]）。
   // 不能按 ':' 切 —— 那会把 IPv6 切坏。这里只剥协议前缀和路径，
   // 方括号交给 iosWda.parseIosSerial 处理。
   const cleanHost = String(host || '')
@@ -1232,7 +1235,7 @@ app.post('/api/ios/register', async (req, res) => {
     return res.json({
       ok: false,
       message:
-        '文件名不对 —— 配对记录必须命名为 <UDID>.plist（例如 00008020-001C181811A3002E.plist）。UDID 就是文件名里那一串。',
+        '文件名不对 —— 配对记录必须命名为 <UDID>.plist（例如 00008030-001122334455.plist）。UDID 就是文件名里那一串。',
     });
   }
 

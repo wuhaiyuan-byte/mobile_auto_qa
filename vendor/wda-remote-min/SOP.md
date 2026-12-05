@@ -20,7 +20,7 @@
 xcrun devicectl list devices
 ```
 
-抄下 `Identifier` 那一串，形如 `00008020-001C181811A3002E`，下面到处要用。
+抄下 `Identifier` 那一串，形如 `00008030-001122334455`，下面到处要用。
 
 > 没有 Mac？在 Linux 上插线后 `pymobiledevice3 usbmux list` 也能看到 UDID。
 
@@ -87,7 +87,7 @@ pymobiledevice3 lockdown pair
 
 ```
 请在设备上点击信任此电脑，然后按 Enter 继续...
-Pairing completed, pair record saved to /root/.local/share/pymobiledevice3/00008020-001C181811A3002E.plist
+Pairing completed, pair record saved to /root/.local/share/pymobiledevice3/00008030-001122334455.plist
 ```
 
 **这条命令需要 root**（usbmuxd 记录目录属 root）。如果用普通用户跑：
@@ -126,8 +126,8 @@ python3 dump-pair-record.py ~/Desktop/lockdown-records <UDID>
 
 ```
 usbmuxd 已知设备 1 台:
-  id=2  00008020-001C181811A3002E  (USB)
-  00008020-001C181811A3002E: 已导出 -> /Users/chimaoshu/Desktop/lockdown-records/00008020-001C181811A3002E.plist  (字段: ['DeviceCertificate', 'EscrowBag', 'HostCertificate', 'HostID', 'HostPrivateKey', 'RootCertificate', 'RootPrivateKey', 'SystemBUID', 'WiFiMACAddress'])
+  id=2  00008030-001122334455  (USB)
+  00008030-001122334455: 已导出 -> ~/Desktop/lockdown-records/00008030-001122334455.plist  (字段: ['DeviceCertificate', 'EscrowBag', 'HostCertificate', 'HostID', 'HostPrivateKey', 'RootCertificate', 'RootPrivateKey', 'SystemBUID', 'WiFiMACAddress'])
 ```
 
 然后：

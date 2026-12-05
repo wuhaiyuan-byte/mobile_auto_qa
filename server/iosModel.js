@@ -102,7 +102,7 @@ function resolveIosModel(productType) {
 /**
  * 拼出设备列表里显示的名字。
  *
- * 形如：iPhone XS Max（iPhone01） / iPad Air (4th gen)（李工的 iPad）
+ * 形如：iPhone XS Max（示例设备名） / iPad Air (4th gen)（某人的 iPad）
  * 设备自己没名字时只显示机型名。
  */
 function buildIosDisplayName(productType, deviceName) {

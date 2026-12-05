@@ -30,9 +30,9 @@
 
 | 环境 | 路径 / 地址 | 说明 |
 | :--- | :--- | :--- |
-| **本机开发服务器** | `/home/opencode/.gemini/antigravity/scratch/miniapp-auto-qa`<br>`http://192.168.3.220:3080` | Linux `x86_64`，系统 Node `v18.19.1`，`ffmpeg` 在 `/usr/bin/ffmpeg`，`adb` 在 `/home/opencode/opencode/android-sdk/platform-tools/adb` |
+| **本机开发服务器** | `/home/opencode/.gemini/antigravity/scratch/miniapp-auto-qa`<br>`http://192.168.1.110:3080` | Linux `x86_64`，系统 Node `v18.19.1`，`ffmpeg` 在 `/usr/bin/ffmpeg`，`adb` 在 `/home/opencode/opencode/android-sdk/platform-tools/adb` |
 | **远端生产服务器** | `/opt/miniapp-auto-qa`<br>主机 `testagent`，用户 `aiagent`，端口 `3080` | 已配置 `systemd` 服务 `autoqa.service`（`/etc/systemd/system/autoqa.service`） |
-| **iOS 桥接机（Mac）** | MacBook Air (`192.168.3.227`) + iPhone XS Max (`192.168.3.40`, iOS `18.7.12`, UDID `00008020-001C181811A3002E`) | WDA 工程位于 `/Users/chimaoshu/Documents/WebDriverAgent/WebDriverAgent.xcodeproj`，通过 `iproxy -s 0.0.0.0 8100:8100 & iproxy -s 0.0.0.0 9100:9100 &` 暴露给 AutoQA |
+| **iOS 桥接机（Mac）** | Mac (`192.168.1.103`) + iPhone (`192.168.1.101`, iOS `18.7.12`, UDID `00008030-001122334455`) | WDA 工程位于 `/Users/<你的用户名>/Documents/WebDriverAgent/WebDriverAgent.xcodeproj`，通过 `iproxy -s 0.0.0.0 8100:8100 & iproxy -s 0.0.0.0 9100:9100 &` 暴露给 AutoQA |
 
 ### 隔离运行时目录（`.runtime/`，已 gitignore）
 所有跨机器易出差异的运行时工具统一隔离在 `.runtime/` 下：
@@ -190,7 +190,7 @@ bash /opt/miniapp-auto-qa/deploy/update.sh
 - 目标：自主探索特爱服务号主要入口、核心内容和基础可用性。
 - 禁止动作：支付、发消息、提交订单、修改个人资料和不可逆操作。
 - 设备：`vivo V2417A`
-- 执行设备：`192.168.3.78:43763`
+- 执行设备：`192.168.1.100:43763`
 - 报告 ID：`rep-1796439819596`
 - 官方报告文件：`autoqa-rep-1796439819596-2026-12-05_03-03-41-bc84f54a.html`
 - 执行状态：`passed`
@@ -216,7 +216,7 @@ bash /opt/miniapp-auto-qa/deploy/update.sh
 查看报告：
 
 ```text
-http://192.168.3.220:3080
+http://192.168.1.110:3080
 测试报告 → 特爱测试1205 → 卡片 Flow
 ```
 
@@ -233,7 +233,7 @@ http://192.168.3.220:3080
 7. ~~结构化明细仍然使用原始提示步骤。~~ ✅ 已完成：「结构化明细」优先展示业务步骤明细，原始提示步骤 / 模型路由 / 运行日志收进默认折叠的「技术明细」区块。
 8. Excel 导出尚未实现。下一步应基于语意整理后的业务步骤实现 `.xlsx` 导出，并保持报告页的 Excel Tab 与真实下载动作一致。 → **待办**
 9. 报告 HTML 导出目前还是原有表格布局。后续应补充应用地图和业务步骤摘要版 HTML 导出。 → **待办**
-10. 当前服务使用前台持续会话运行。重启服务时执行 `node server/index.js`，并验证 `http://192.168.3.220:3080` 返回 `HTTP 200` 后再告诉用户可查看。
+10. 当前服务使用前台持续会话运行。重启服务时执行 `node server/index.js`，并验证 `http://192.168.1.110:3080` 返回 `HTTP 200` 后再告诉用户可查看。
 
 ### 重要工作方式
 
@@ -330,7 +330,7 @@ this.attachRecorderItem(task, screenshot, 'after-calling');
 
 ### 9.6 真机实测：加载耗时数据（本轮实测，用于定阈值）
 
-设备：vivo V2417A `192.168.3.78:33325`，微信「特爱服务号」页面。方法：`adb exec-out screencap` 轮询采样，
+设备：vivo V2417A `192.168.1.100:33325`，微信「特爱服务号」页面。方法：`adb exec-out screencap` 轮询采样，
 用 ffmpeg 解码算灰度标准差判定「空白 / 有内容」（阈值 25）。脚本：`.review/measure.cjs`、`.review/measure-repeat.cjs`。
 
 **「点开敏宝知识大全」5 轮复测**（内容页 std>60 判定可见）：
@@ -790,7 +790,7 @@ cd "/home/opencode/oc-team-platform/data/sandboxes/usr_2e50b5b2b122/workspace/mo
 ./start.sh --status     # 健康检查 / 进程 / 日志
 ```
 
-访问地址：`http://192.168.3.220:3080`（`127.0.0.1:3080` 等价）。
+访问地址：`http://192.168.1.110:3080`（`127.0.0.1:3080` 等价）。
 
 ---
 
@@ -855,7 +855,7 @@ ios:
 | 项 | 结果 |
 | :--- | :--- |
 | 环境自检 API | ✅ 配对记录 + pymobiledevice3 均就位 |
-| mDNS 扫描 | ✅ 扫到真实 iPhone `192.168.3.40` |
+| mDNS 扫描 | ✅ 扫到真实 iPhone `192.168.1.101` |
 | IPv6 客户端链路 | ✅ 设备信息 / 截图 / 点击全通 |
 | Midscene `ios:` target | ✅ 端到端跑通（截图 → 模型定位 → 动作） |
 | 平台 YAML 生成 | ✅ `wdaHost: "[fd00::1]"` |
