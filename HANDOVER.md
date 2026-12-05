@@ -251,20 +251,45 @@ http://192.168.3.220:3080
 
 ### 8.1 运行环境变更（重要）
 
-原仓库目录 `/home/opencode/.gemini/antigravity/scratch/miniapp-auto-qa` 在本轮 Agent 的沙箱中**只读**（`touch` / `mkdir` / 写文件全部 `Permission denied`，`sudo` 被沙箱拦截）。因此本轮工作在可写副本中完成：
+原仓库目录 `/home/opencode/.gemini/antigravity/scratch/miniapp-auto-qa` 在本轮 Agent 的沙箱中**只读**。原因是 OpenCode 沙箱启用了 **Landlock**，只允许写入以下路径：
+
+```text
+/home/opencode/oc-team-platform/data/sandboxes/usr_2e50b5b2b122   # 本沙箱
+/home/opencode/oc-team-platform/data/sandboxes/_shared/ws_8bfc510bb0a4
+/tmp
+/dev
+```
+
+因此本轮工作在可写副本中完成，并且**用户已确认后续就以沙箱目录为准**：
 
 | 项目 | 路径 |
 | :--- | :--- |
-| **本轮工作副本（当前 3080 服务运行在此）** | `/home/opencode/oc-team-platform/data/sandboxes/usr_2e50b5b2b122/workspace/mobile auto qa` |
-| 原仓库（只读，作为 `.runtime` 只读依赖与 Git 历史来源） | `/home/opencode/.gemini/antigravity/scratch/miniapp-auto-qa` |
+| **当前唯一的正式工作目录（3080 服务运行在此）** | `/home/opencode/oc-team-platform/data/sandboxes/usr_2e50b5b2b122/workspace/mobile auto qa` |
+| 原仓库（只读，仅作为历史参考） | `/home/opencode/.gemini/antigravity/scratch/miniapp-auto-qa` |
 
-副本的做法：
-- `node_modules` / `client/node_modules` 用 `rsync` 完整复制（非软链，避免 `.runtime` 只读导致写入失败）。
-- `.runtime/node22`、`.runtime/scrcpy-server-v3.1`、`scrcpy-server-v2.7`、`.runtime/midscene/node_modules` 使用**软链**指向原仓库（只读执行没问题）。
-- `.runtime/midscene/midscene_run/` 在副本内是**真实可写目录**（Midscene 需要往 `report/` 写报告），历史 19 份报告已用 `rsync` 全量复制。
-- `data/store.json` 是原仓库的完整副本（含 26 份报告、模型配置、设备配置）。
+沙箱副本的做法（**已完全自包含，不依赖原仓库**）：
+- `node_modules` / `client/node_modules` / `.runtime/node22` / `.runtime/midscene/node_modules` / `.runtime/scrcpy-server-*` 全部用 `rsync` / `cp` **实体复制**，没有任何指向沙箱外的软链（已用 `find -type l` 校验）。
+- `.runtime/midscene/midscene_run/` 是沙箱内真实可写目录（Midscene 需要往 `report/` 写报告），历史 19 份报告已全量复制。
+- `data/store.json` 是完整副本（26 份报告、模型配置、设备配置），并已新增 `reportSemantics`。
+- 副本 `git remote` 与原仓库同一个 GitHub 仓库，提交历史连续，本轮提交已推送 `origin/main`（`53e8a8e`）。
 
-> ⚠️ **后续接手者注意**：原仓库目录仍是「上一轮代码」。要合并回原仓库，请在副本里执行 `git diff > /tmp/report-p0.patch`，再到原仓库 `git apply /tmp/report-p0.patch`（原仓库恢复写权限后）。副本的 `git remote` 指向同一个 GitHub 仓库，提交历史与原仓库一致。
+> ⚠️ **原仓库目录是上一轮代码**。若还要在原目录运行，先 `git pull` 再启动；两个目录同时监听 3080 会冲突。
+
+### 8.1.1 沙箱内服务运维（新增 `start.sh`）
+
+```bash
+cd "/home/opencode/oc-team-platform/data/sandboxes/usr_2e50b5b2b122/workspace/mobile auto qa"
+
+./start.sh --daemon    # 后台常驻（自动拉起崩溃的 node 进程）
+./start.sh --status    # 健康检查 + 进程 + 日志尾部
+./start.sh --stop      # 停止
+./start.sh             # 前台守护循环
+```
+
+- 守护循环把 `node server/index.js` 跑在 `while true` 里，进程崩溃后 3 秒自动重启；已实测 `kill -9` 后 3 秒恢复。
+- 日志：`/tmp/autoqa-3080.log`（含 `[supervisor]` 启动/重启记录）。
+- 服务进程 `setsid` 脱离会话（PPID=1），**OpenCode 会话结束不影响服务**。
+- 沙箱目录本身是长期存活的（`sandboxes/` 下有 9 个历史沙箱，最早 2025-11-21），不是临时容器。
 
 ### 8.2 本轮核心改动
 
@@ -324,12 +349,10 @@ http://192.168.3.220:3080
 ### 8.5 当前 3080 服务
 
 ```bash
-# 当前 3080 服务运行在可写副本中（后台常驻）
+# 常驻服务（沙箱内，自带崩溃自动拉起）
 cd "/home/opencode/oc-team-platform/data/sandboxes/usr_2e50b5b2b122/workspace/mobile auto qa"
-setsid nohup node server/index.js > /tmp/autoqa-3080.log 2>&1 < /dev/null &
-
-# 重启后自检
-curl -s -o /dev/null -w "%{http_code}\n" http://192.168.3.220:3080/   # 期望 200
+./start.sh --daemon
+./start.sh --status     # 健康检查 / 进程 / 日志
 ```
 
-> 原仓库路径下的 `node server/index.js` 仍可启动，但那是**旧代码**（不含本轮 P0 改造）。
+访问地址：`http://192.168.3.220:3080`（`127.0.0.1:3080` 等价）。
