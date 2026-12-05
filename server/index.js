@@ -19,6 +19,7 @@ const adb = require('./adb');
 const iosWda = require('./iosWda');
 const iosWireless = require('./iosWireless');
 const iosRegister = require('./iosRegister');
+const iosModel = require('./iosModel');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
 const { runNativeLiveTest, normalizeChatEndpoint, postJsonIpv4 } = require('./visionRunner');
 const scrcpyStream = require('./scrcpyStream');
@@ -514,6 +515,10 @@ app.get('/api/devices', async (_req, res) => {
         return {
           ...d,
           mode: 'ios-wda',
+          // 老记录没存机型信息时，至少把 iPhone/iPad 的品类补上，
+          // 别让 iPad 显示成 iPhone
+          model: d.model || (d.modelCode ? iosModel.resolveIosModel(d.modelCode).name : d.model),
+          category: d.category || (d.modelCode ? iosModel.resolveIosModel(d.modelCode).category : d.category),
           online: Boolean(st.online),
           state: st.online ? 'device' : 'offline',
           keepAlive: false,
@@ -724,24 +729,44 @@ function saveConfirmedDeviceToStore(device) {
   if (!store.savedDevices) store.savedDevices = [];
   if (!store.deviceSettings) store.deviceSettings = {};
 
-  const existing = store.savedDevices.find(
-    (d) =>
+  // iOS 设备的 serial 是「运行时地址」（ios://[隧道IPv6]:8100），
+  // 每次建隧道地址都变 —— 按 serial 去重永远匹配不上，
+  // 结果就是同一台设备注册一次多一条记录（列表里一堆重复 iPhone）。
+  // 所以 iOS 走 **UDID** 去重：UDID 是设备出厂就定死的，不会变。
+  const isIosDevice = device.mode === 'ios-wda' || iosWda.isIosSerial(device.serial);
+  const deviceUdid = device.udid || '';
+
+  const existing = store.savedDevices.find((d) => {
+    if (isIosDevice && deviceUdid && d.udid) return d.udid === deviceUdid;
+    return (
       d.serial === device.serial ||
       (device.mdnsInstance && d.mdnsInstance && d.mdnsInstance === device.mdnsInstance) ||
       (device.ip && d.ip && d.ip === device.ip && d.mode === 'wifi')
-  );
+    );
+  });
 
   let record;
   if (existing) {
-    existing.name = device.name || existing.name;
-    existing.serial = device.serial;
-    existing.mode = device.mode || existing.mode;
-    existing.ip = device.ip || existing.ip;
-    existing.port = device.port ?? existing.port;
-    if (device.mjpegPort) existing.mjpegPort = device.mjpegPort;
-    existing.mdnsInstance = device.mdnsInstance || existing.mdnsInstance;
-    record = existing;
-  } else {
+    // 同一台设备重新注册：把旧的记录连同它的设置一起清掉再重建，
+    // 否则会留下一堆指向已失效地址的孤儿设置。
+    if (existing.serial !== device.serial) {
+      delete store.deviceSettings[existing.serial];
+      store.savedDevices = store.savedDevices.filter((d) => d.id !== existing.id);
+    } else {
+      existing.name = device.name || existing.name;
+      existing.mode = device.mode || existing.mode;
+      existing.ip = device.ip || existing.ip;
+      existing.port = device.port ?? existing.port;
+      if (device.mjpegPort) existing.mjpegPort = device.mjpegPort;
+      existing.mdnsInstance = device.mdnsInstance || existing.mdnsInstance;
+      if (deviceUdid) existing.udid = deviceUdid;
+      if (device.modelCode) existing.modelCode = device.modelCode;
+      if (device.model) existing.model = device.model;
+      record = existing;
+    }
+  }
+
+  if (!record) {
     record = {
       id: `dev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name: device.name || device.displayName || device.serial,
@@ -750,10 +775,13 @@ function saveConfirmedDeviceToStore(device) {
       ip: device.ip || '',
       port: device.port ?? null,
       ...(device.mjpegPort ? { mjpegPort: device.mjpegPort } : {}),
+      ...(deviceUdid ? { udid: deviceUdid } : {}),
+      ...(device.model ? { model: device.model } : {}),
+      ...(device.modelCode ? { modelCode: device.modelCode } : {}),
       mdnsInstance: device.mdnsInstance || '',
       note:
         device.mode === 'ios-wda'
-          ? 'iOS 无线 WDA 设备，通过局域网 8100/9100 端口实时投屏与控制'
+          ? 'iOS 无线设备（Wi-Fi 隧道 + WebDriverAgent），实时投屏与控制'
           : '通过新增设备向导添加，离线后可一键免配对重连',
       createdAt: new Date().toISOString(),
     };
@@ -786,8 +814,57 @@ function saveConfirmedDeviceToStore(device) {
   return record;
 }
 
+/**
+ * 清理失效的 iOS 设备记录。
+ *
+ * iOS 设备的记录里存的是「隧道地址」（ios://[fdXX::1]:8100），
+ * 而这个地址每次建隧道都会变 —— 所以旧记录一旦隧道断了就永远连不上，
+ * 留在列表里就是一堆「幽灵 iPhone」（这正是用户看到的冲突）。
+ *
+ * 这里在保存新 iOS 设备时顺手清一遍：把连不上的旧 iOS 记录删掉，
+ * 连得上的保留（说明隧道还活着，是有用的）。
+ */
+async function pruneStaleIosDevices(keepSerial) {
+  const store = readStore();
+  const iosDevices = (store.savedDevices || []).filter(
+    (d) => (d.mode === 'ios-wda' || iosWda.isIosSerial(d.serial)) && d.serial !== keepSerial
+  );
+  if (!iosDevices.length) return { removed: [] };
+
+  const removed = [];
+  for (const d of iosDevices) {
+    const { host, wdaPort } = iosWda.parseIosSerial(d.serial);
+    const st = await iosWda.checkWdaStatus(d.ip || host, d.port || wdaPort, 1200);
+    if (!st.online) {
+      removed.push({ id: d.id, name: d.name, serial: d.serial });
+    }
+  }
+  if (!removed.length) return { removed };
+
+  const ids = new Set(removed.map((r) => r.id));
+  const serials = new Set(removed.map((r) => r.serial));
+  store.savedDevices = store.savedDevices.filter((d) => !ids.has(d.id));
+  if (store.deviceSettings) {
+    for (const s of serials) delete store.deviceSettings[s];
+  }
+  if (store.dismissedDevices) {
+    store.dismissedDevices = store.dismissedDevices.filter((k) => !serials.has(k));
+  }
+  writeStore(store);
+  return { removed };
+}
+
 app.post('/api/devices/connect-ios', async (req, res) => {
-  const { host, wdaPort = 8100, mjpegPort = 9100, name, save = false } = req.body || {};
+  const {
+    host,
+    wdaPort = 8100,
+    mjpegPort = 9100,
+    name,
+    save = false,
+    udid,
+    deviceName,
+    productType,
+  } = req.body || {};
   // host 可能是 IPv4（192.168.3.40）、IPv6 字面量（fd00::1 或 [fd00::1]）。
   // 不能按 ':' 切 —— 那会把 IPv6 切坏。这里只剥协议前缀和路径，
   // 方括号交给 iosWda.parseIosSerial 处理。
@@ -803,7 +880,11 @@ app.post('/api/devices/connect-ios', async (req, res) => {
     return res.json({ ok: false, message: '请输入 iPhone 或 Mac 的局域网 IP 地址' });
   }
   try {
-    const info = await iosWda.getIosDeviceInfo(cleanHost, portNum, mjpegNum);
+    const info = await iosWda.getIosDeviceInfo(cleanHost, portNum, mjpegNum, {
+      udid,
+      deviceName,
+      productType,
+    });
     if (save) {
       saveConfirmedDeviceToStore({
         ...info,
@@ -864,7 +945,16 @@ app.get('/api/ios/wireless/scan', async (_req, res) => {
 
 /** 创建一条无线连接（异步建隧道） */
 app.post('/api/ios/wireless/connect', async (req, res) => {
-  const { host, udid, bundle, mode, save = false, name } = req.body || {};
+  const {
+    host,
+    udid,
+    bundle,
+    mode,
+    save = false,
+    name,
+    deviceName,
+    productType,
+  } = req.body || {};
   const cleanHost = String(host || '').trim().replace(/^https?:\/\//i, '').split('/')[0].trim();
   if (!cleanHost) {
     return res.json({ ok: false, message: '请填写 iPhone 的 Wi-Fi IP 地址' });
@@ -894,7 +984,11 @@ app.post('/api/ios/wireless/connect', async (req, res) => {
     .then(async () => {
       // 顺手把设备信息取出来（顺带验证 WDA 真的可用）
       try {
-        const info = await iosWda.getIosDeviceInfo(conn.wdaHost, conn.wdaPort, 9100);
+        const info = await iosWda.getIosDeviceInfo(conn.wdaHost, conn.wdaPort, 9100, {
+          udid: pairing.udid,
+          deviceName,
+          productType,
+        });
         conn.deviceInfo = { ...conn.deviceInfo, ...info };
         if (save) {
           const record = saveConfirmedDeviceToStore({
@@ -904,9 +998,18 @@ app.post('/api/ios/wireless/connect', async (req, res) => {
             ip: conn.wdaHost,
             port: conn.wdaPort,
             mjpegPort: 9100,
-            note: `iPhone 无线连接（${conn.mode === 'kernel' ? '内核隧道' : '用户态隧道'} · ${cleanHost}）`,
+            udid: pairing.udid,
           });
           conn.deviceInfo.savedId = record.id;
+          // 顺手清掉失效的旧 iOS 记录（隧道地址每次都变，旧的永远连不上）
+          const pruned = await pruneStaleIosDevices(record.serial);
+          if (pruned.removed.length) {
+            console.log(
+              `[AutoQA] 清理了 ${pruned.removed.length} 条失效的 iOS 设备记录：${pruned.removed
+                .map((r) => r.name)
+                .join('、')}`
+            );
+          }
         }
       } catch (err) {
         conn._say(`设备信息读取失败：${err.message}`);

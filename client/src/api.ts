@@ -49,7 +49,16 @@ export const api = {
       }
     ),
 
-  connectIosWda: (payload: { host: string; wdaPort?: number; mjpegPort?: number; name?: string; save?: boolean }) =>
+  connectIosWda: (payload: {
+    host: string;
+    wdaPort?: number;
+    mjpegPort?: number;
+    name?: string;
+    save?: boolean;
+    udid?: string;
+    deviceName?: string;
+    productType?: string;
+  }) =>
     request<{ ok: boolean; message: string; device?: ConnectedDeviceInfo | null }>('/api/devices/connect-ios', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -77,7 +86,15 @@ export const api = {
     ),
 
   /** 发起无线连接（异步建隧道，30~90s） */
-  iosWirelessConnect: (payload: { host: string; udid?: string; bundle?: string; save?: boolean; name?: string }) =>
+  iosWirelessConnect: (payload: {
+    host: string;
+    udid?: string;
+    bundle?: string;
+    save?: boolean;
+    name?: string;
+    deviceName?: string;
+    productType?: string;
+  }) =>
     request<{ ok: boolean; connectionId?: string; message: string }>('/api/ios/wireless/connect', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -144,7 +161,13 @@ export const api = {
     request<{
       ok: boolean;
       message: string;
-      device: { name: string | null; iosVersion: string | null; udid: string | null; model: string | null } | null;
+      device: {
+        name: string | null;
+        iosVersion: string | null;
+        udid: string | null;
+        model: string | null;
+        productType?: string | null;
+      } | null;
       wda: {
         bundleId: string;
         displayName: string;

@@ -221,6 +221,7 @@ async def probe_device():
             'iosVersion': values.get('ProductVersion'),
             'udid': values.get('UniqueDeviceID'),
             'model': values.get('ProductType'),
+            'productType': values.get('ProductType'),
         }
         out['matchedRecord'] = True
         return info

@@ -30,6 +30,12 @@ export interface DeviceItem {
   state: string;
   isEphemeral?: boolean;
   keepAlive?: boolean;
+  /** iOS 设备 UDID —— 去重与识别同一台设备的稳定标识 */
+  udid?: string;
+  /** 真实机型名（如 iPhone XS Max / iPad Air (4th gen)） */
+  model?: string;
+  /** 机型代号（如 iPhone11,6 / iPad13,1） */
+  modelCode?: string;
 }
 
 export interface ConnectedDeviceInfo {
@@ -46,6 +52,12 @@ export interface ConnectedDeviceInfo {
   port?: number | null;
   mjpegPort?: number | null;
   mdnsInstance?: string;
+  /** iOS 设备标识：设备出厂定死，用它去重（serial 里的隧道地址每次都变） */
+  udid?: string | null;
+  /** 机型代号，如 iPhone11,6 / iPad13,1 */
+  modelCode?: string | null;
+  /** 品类：iPhone / iPad / iPod */
+  category?: string;
 }
 
 export interface DeviceDisplaySettings {

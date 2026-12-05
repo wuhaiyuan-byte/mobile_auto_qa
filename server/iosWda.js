@@ -1,4 +1,5 @@
 const http = require('http');
+const { resolveIosModel, buildIosDisplayName } = require('./iosModel');
 
 const wdaSessionCache = new Map(); // "host:port" -> { sessionId, width, height, scale, updatedAt }
 
@@ -223,7 +224,17 @@ async function ensureWdaSession(host, wdaPort = 8100) {
   return info;
 }
 
-async function getIosDeviceInfo(host, wdaPort = 8100, mjpegPort = 9100) {
+/**
+ * 读取 iOS 设备信息。
+ *
+ * @param {string} host WDA 地址（可能是 IPv6 隧道地址）
+ * @param {number} wdaPort
+ * @param {number} mjpegPort
+ * @param {object} [known] 已知的设备信息（来自探测）：{ udid, deviceName, productType }
+ *   —— 用来显示真实机型。之前这里把机型硬编码成 'iPhone'，
+ *      所以 iPad 加进来也显示成 iPhone。
+ */
+async function getIosDeviceInfo(host, wdaPort = 8100, mjpegPort = 9100, known = {}) {
   const status = await checkWdaStatus(host, wdaPort, 3500);
   if (!status.ok) {
     throw new Error(status.error || `无法连接 WDA (${host}:${wdaPort})`);
@@ -240,11 +251,21 @@ async function getIosDeviceInfo(host, wdaPort = 8100, mjpegPort = 9100) {
   } catch {}
 
   const ver = status.osVersion ? `iOS ${status.osVersion}` : 'iOS';
+  // 机型：优先用探测到的 ProductType（iPhone11,6 / iPad13,1 …），
+  // 拿不到就退回 iPhone —— 但绝不把 iPad 说成 iPhone。
+  const productType = known.productType || '';
+  const { category, name: modelName } = resolveIosModel(productType);
+  const displayName = buildIosDisplayName(productType, known.deviceName);
+
   return {
     serial: makeIosSerial(host, wdaPort),
-    model: 'iPhone',
+    // serial 里带 UDID 的写法让同设备可去重；地址部分仍是运行时地址
+    udid: known.udid || null,
+    model: modelName,
+    modelCode: productType || null,
+    category,
     brand: 'Apple',
-    displayName: `iPhone (${ver})`,
+    displayName: displayName || `${category} (${ver})`,
     androidVersion: ver,
     screenWidth: width,
     screenHeight: height,
