@@ -36,6 +36,8 @@ export interface DeviceItem {
   model?: string;
   /** 机型代号（如 iPhone11,6 / iPad13,1） */
   modelCode?: string;
+  /** iOS 无线隧道状态：live=通 / reconnecting=正在重建 / down=断了 */
+  tunnelState?: 'live' | 'reconnecting' | 'down';
 }
 
 export interface ConnectedDeviceInfo {

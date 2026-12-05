@@ -20,6 +20,7 @@ const iosWda = require('./iosWda');
 const iosWireless = require('./iosWireless');
 const iosRegister = require('./iosRegister');
 const iosModel = require('./iosModel');
+const iosAutoReconnect = require('./iosAutoReconnect');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
 const { runNativeLiveTest, normalizeChatEndpoint, postJsonIpv4 } = require('./visionRunner');
 const scrcpyStream = require('./scrcpyStream');
@@ -517,6 +518,12 @@ app.get('/api/devices', async (_req, res) => {
           ? { host: active.wdaHost, wdaPort: active.wdaPort }
           : iosWda.parseIosSerial(d.serial);
         const st = await iosWda.checkWdaStatus(host, wdaPort, 1800);
+        // 隧道状态：live=通、reconnecting=正在重建、down=断了
+        const tunnelState = st.online
+          ? 'live'
+          : active?.state === 'starting'
+            ? 'reconnecting'
+            : 'down';
         return {
           ...d,
           mode: 'ios-wda',
@@ -526,6 +533,7 @@ app.get('/api/devices', async (_req, res) => {
           category: d.category || (d.modelCode ? iosModel.resolveIosModel(d.modelCode).category : d.category),
           online: Boolean(st.online),
           state: st.online ? 'device' : 'offline',
+          tunnelState,
           keepAlive: false,
         };
       }
@@ -3680,4 +3688,6 @@ server.listen(PORT, '0.0.0.0', () => {
   // 清理上一次服务遗留的无线隧道 —— 否则设备侧的 CoreDeviceProxy 还被占着，
   // 新的连接会撞车（iOS 的 CoreDeviceProxy 是独占的）
   iosWireless.cleanupOrphanTunnels().catch(() => {});
+  // 自动重连：iPhone 息屏会关掉无线连接，隧道随之断掉
+  iosAutoReconnect.start();
 });

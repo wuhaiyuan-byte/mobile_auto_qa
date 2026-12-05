@@ -434,6 +434,59 @@ async function cleanupOrphanTunnels() {
   return killed;
 }
 
+/**
+ * 幂等地确保某台设备有一条可用连接。
+ *
+ * 自动重连靠它 —— 定时器每轮调一次：
+ *   - 已有活跃连接 → 直接用（不重复建）
+ *   - 没有 → 建一条（并先拆掉同设备的旧连接）
+ *
+ * 带退避：iPhone 息屏会关无线连接，如果一直失败就一直重试会把
+ * 设备和网络拖垮 —— 所以同一台设备失败后要等一段时间再试。
+ */
+const reconnectBackoffMs = 90000;
+const lastAttemptAt = new Map(); // udid -> { at, failed }
+
+async function ensureConnection({ udid, host, bundle }) {
+  if (!udid || !host) return { ok: false, reason: 'missing-info' };
+
+  const existing = findByUdid(udid);
+  if (existing) {
+    // 已经在建或已就绪 → 不动它
+    if (existing.state === 'ready' || existing.state === 'starting' || existing.state === 'idle') {
+      return { ok: true, connection: existing, created: false };
+    }
+  }
+
+  // 退避：刚失败过就别急着再试
+  const last = lastAttemptAt.get(udid);
+  if (last?.failed && Date.now() - last.at < reconnectBackoffMs) {
+    return { ok: false, reason: 'backoff', connection: existing || null };
+  }
+  if (last && !last.failed && Date.now() - last.at < 5000) {
+    return { ok: false, reason: 'too-soon', connection: existing || null };
+  }
+
+  // 先拆旧的（iOS 的 CoreDeviceProxy 是独占的）
+  await stopByUdid(udid);
+
+  const conn = new WirelessConnection({ host, udid, bundle });
+  connections.set(conn.id, conn);
+  lastAttemptAt.set(udid, { at: Date.now(), failed: false });
+
+  conn
+    .start()
+    .then(() => {
+      lastAttemptAt.set(udid, { at: Date.now(), failed: false });
+    })
+    .catch((err) => {
+      lastAttemptAt.set(udid, { at: Date.now(), failed: true });
+      console.log(`[AutoQA] 自动重连 ${udid} 失败：${err?.message || err}`);
+    });
+
+  return { ok: true, connection: conn, created: true };
+}
+
 /** 拆掉某台设备的旧连接（重建隧道前调用） */
 async function stopByUdid(udid) {
   const existing = findByUdid(udid);
@@ -572,6 +625,7 @@ module.exports = {
   listConnections,
   findByUdid,
   findByWdaHost,
+  ensureConnection,
   stopByUdid,
   cleanupOrphanTunnels,
   stopAll,

@@ -447,20 +447,33 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                               <span className="text-sm font-semibold text-zinc-950">{d.name}</span>
                               {d.mode === 'ios-wda' && (
                                 // 隧道标记：图标 + 两个字。隧道是绑这台设备的，
-                                // 状态直接标在卡片上，不用在下面单列一堆会话
+                                // 状态直接标在卡片上，不用在下面单列一堆会话。
+                                // 图标承担状态：脉冲=通、旋转=正在重建、静止=断了
                                 <span
                                   className={`inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded border ${
-                                    d.online
+                                    d.tunnelState === 'live'
                                       ? 'border-zinc-950 bg-zinc-950 text-white'
-                                      : 'border-zinc-300 bg-white text-zinc-400'
+                                      : d.tunnelState === 'reconnecting'
+                                        ? 'border-zinc-400 bg-white text-zinc-600'
+                                        : 'border-zinc-300 bg-white text-zinc-400'
                                   }`}
                                   title={
-                                    d.online
+                                    d.tunnelState === 'live'
                                       ? '无线隧道已建立 —— 设备通过 Wi-Fi 隧道接入'
-                                      : '无线隧道未建立 —— 点「一键重连」重建'
+                                      : d.tunnelState === 'reconnecting'
+                                        ? '无线隧道正在自动重建…'
+                                        : '无线隧道已断开 —— 正在自动重连，或点「一键重连」'
                                   }
                                 >
-                                  <Radio className={`w-2.5 h-2.5 ${d.online ? 'animate-pulse' : ''}`} />
+                                  {d.tunnelState === 'reconnecting' ? (
+                                    <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                                  ) : (
+                                    <Radio
+                                      className={`w-2.5 h-2.5 ${
+                                        d.tunnelState === 'live' ? 'animate-pulse' : ''
+                                      }`}
+                                    />
+                                  )}
                                   隧道
                                 </span>
                               )}
