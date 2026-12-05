@@ -24,6 +24,97 @@ const SCRCPY_JAR_REMOTE = '/data/local/tmp/autoqa-scrcpy-server.jar';
 const pushedSerials = new Set();
 const activeScrcpySessions = new Map();
 
+// ==================== 画面变化时间线 ====================
+//
+// 记录设备画面每次变化的时间与幅度（H.264 帧体积）。
+// 用途：跑测期间并行采集，事后就能算出「某次跳转后画面过了多久才稳定」，
+// 从而把「加载慢」变成可上报的缺陷，而不是靠固定 sleep 掩盖。
+//
+// 幅度判读（实测）：画面静止时帧很小（185~2.5KB），页面转场/重绘时帧明显变大（3.7KB~20KB）。
+
+const frameTimelines = new Map();
+const TIMELINE_MAX_FRAMES = 6000;
+
+function recordFrameEvent(serial, bytes) {
+  let list = frameTimelines.get(serial);
+  if (!list) {
+    list = [];
+    frameTimelines.set(serial, list);
+  }
+  list.push({ ts: Date.now(), bytes });
+  if (list.length > TIMELINE_MAX_FRAMES) list.splice(0, list.length - TIMELINE_MAX_FRAMES);
+}
+
+/** 取某个时间窗口内的画面变化时间线 */
+function getFrameTimeline(serial, sinceTs = 0, untilTs = Number.MAX_SAFE_INTEGER) {
+  const list = frameTimelines.get(serial) || [];
+  return list.filter((item) => item.ts >= sinceTs && item.ts <= untilTs);
+}
+
+/** 清空某设备的时间线（跑测前调用，避免混入上一次的数据） */
+function resetFrameTimeline(serial) {
+  frameTimelines.delete(serial);
+}
+
+// ==================== 时间线记录器 ====================
+//
+// 跑测期间需要持续记录画面变化时间线（用来算页面加载耗时）。
+// 但这个会话可能被设备端回收（内存不足时 scrcpy server 会被 OOM 杀掉、
+// 或被 Midscene 自己的 scrcpy 抢占编码器），所以要能自动重建。
+
+const timelineRecorders = new Map();
+
+function startTimelineRecorder(serial, options = {}) {
+  if (timelineRecorders.has(serial)) return timelineRecorders.get(serial);
+  const entry = { unsub: null, closed: false, retryTimer: null };
+  const attach = () => {
+    if (entry.closed) return;
+    entry.unsub = subscribeScrcpyH264(serial, options, {
+      onData: () => {},
+      onError: () => {},
+      onClose: () => {
+        entry.unsub = null;
+        if (entry.closed) return;
+        // 会话被关掉了，等一下重建（设备可能正在释放编码器）
+        entry.retryTimer = setTimeout(attach, 2000);
+      },
+    });
+  };
+  attach();
+  timelineRecorders.set(serial, entry);
+  return entry;
+}
+
+function stopTimelineRecorder(serial) {
+  const entry = timelineRecorders.get(serial);
+  if (!entry) return;
+  entry.closed = true;
+  if (entry.retryTimer) clearTimeout(entry.retryTimer);
+  try { entry.unsub?.(); } catch {}
+  timelineRecorders.delete(serial);
+}
+
+/**
+ * 重置某设备的所有流（会话 + 转码器）。
+ *
+ * 必要场景：跑测前会清理设备上残留的 scrcpy server（否则占住编码器），
+ * 而那个清理会把我们自己的 scrcpy server 一起杀掉 —— 此时旧会话的 socket 还连着
+ * 但永远收不到数据（表现为「会话存在、一帧不发」）。所以清理后必须重建。
+ */
+function resetDeviceStreams(serial) {
+  const transcoder = jpegTranscoders.get(serial);
+  if (transcoder) {
+    try { transcoder.close(); } catch {}
+    jpegTranscoders.delete(serial);
+  }
+  const session = activeScrcpySessions.get(serial);
+  if (session) {
+    try { session.cleanup(); } catch {}
+    activeScrcpySessions.delete(serial);
+  }
+  resetFrameTimeline(serial);
+}
+
 function execAdbSimple(args, timeout = 8000) {
   return new Promise((resolve) => {
     execFile(adb.ADB_BIN, args, { timeout, killSignal: 'SIGKILL' }, (err, stdout, stderr) => {
@@ -79,13 +170,27 @@ function connectTcpWithRetry(port, maxWaitMs = 5000, isClosedFn = () => false) {
 
 /**
  * Annex-B H.264 NAL Unit Framer:
- * Reassembles arbitrary TCP chunks into 100% complete Annex-B NAL units / Access Units
- * (each emitted Buffer starts with 00 00 00 01 and ends cleanly at the next start code).
+ * Reassembles arbitrary TCP chunks into complete Annex-B NAL units / Access Units.
  * This prevents JMuxer's MSE SourceBuffer from ever receiving a chopped half-frame.
+ *
+ * 注意：Annex-B 的起始码有 **3 字节（00 00 01）** 和 **4 字节（00 00 00 01）** 两种。
+ * 旧实现只认 4 字节，遇到 3 字节起始码会把整段数据丢掉 —— 表现是
+ * 「热池会话存在但一帧都收不到」「转码器没有输出」。
  */
 function createAnnexBFramer(onNalUnit) {
   let buf = Buffer.alloc(0);
-  const START4 = Buffer.from([0x00, 0x00, 0x00, 0x01]);
+
+  // 找到下一个起始码（兼容 3 / 4 字节）
+  const findStartCode = (buffer, from = 0) => {
+    for (let i = from; i + 3 <= buffer.length; i += 1) {
+      if (buffer[i] !== 0 || buffer[i + 1] !== 0) continue;
+      if (buffer[i + 2] === 1) return { index: i, size: 3 };
+      if (i + 3 < buffer.length && buffer[i + 2] === 0 && buffer[i + 3] === 1) {
+        return { index: i, size: 4 };
+      }
+    }
+    return null;
+  };
 
   return (chunk) => {
     buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
@@ -94,24 +199,49 @@ function createAnnexBFramer(onNalUnit) {
       buf = buf.subarray(buf.length - 512 * 1024);
     }
 
-    let first = buf.indexOf(START4);
-    if (first === -1) return;
-    if (first > 0) {
-      buf = buf.subarray(first);
-      first = 0;
+    const first = findStartCode(buf, 0);
+    if (!first) {
+      // 保留尾部可能不完整的起始码，其余丢弃
+      if (buf.length > 3) buf = buf.subarray(buf.length - 3);
+      return;
+    }
+    if (first.index > 0) {
+      buf = buf.subarray(first.index);
     }
 
     while (true) {
-      const next = buf.indexOf(START4, 4);
-      if (next === -1) break;
-      const nal = buf.subarray(0, next);
-      buf = buf.subarray(next);
-      if (nal.length > 4) {
-        const nalType = nal[4] & 0x1f;
-        onNalUnit(Buffer.from(nal), nalType);
+      const next = findStartCode(buf, 3);
+      if (!next) break;
+      const nal = buf.subarray(0, next.index);
+      buf = buf.subarray(next.index);
+      if (nal.length > next.size) {
+        onNalUnit(Buffer.from(nal), nal[next.size] & 0x1f);
       }
     }
   };
+}
+
+/**
+ * 清理设备上残留的 scrcpy server 进程。
+ *
+ * 为什么要清：scrcpy server 是用 app_process 跑在设备上的，
+ * 杀掉 adb shell 不一定会带走设备端的进程。残留实例会占住屏幕编码器，
+ * 表现为「会话建立成功但一帧都收不到」（实测设备上积累了 3 组残留）。
+ * scrcpy 官方客户端启动时也会做同样的清理。
+ */
+async function killStaleScrcpyServers(serial) {
+  // 注意用 `scrcpy[.]Server` 这种写法：pkill -f 会匹配进程自己的命令行，
+  // 直接写 com.genymobile.scrcpy.Server 会把执行 pkill 的那个 shell 一起杀掉，
+  // 导致后续 adb 命令（forward / app_process）异常。
+  const res = await execAdbSimple(
+    ['-s', serial, 'shell', "pkill -f 'com.genymobile.scrcpy[.]Server'"],
+    5000
+  );
+  // pkill 没有匹配到进程时返回非 0，属于正常情况
+  if (!res.ok && !/not found|No matching|Usage/i.test(String(res.stderr || ''))) {
+    console.error('[scrcpy] 清理残留 scrcpy server 失败:', String(res.stderr || '').slice(0, 120));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 400));
 }
 
 function isScrcpyAvailable() {
@@ -159,7 +289,10 @@ function ensureJpegTranscoderUnsafe(serial, options = {}) {
   const key = `${maxSize}:${maxFps}:${bitrate}`;
 
   const existing = jpegTranscoders.get(serial);
-  if (existing && !existing.closed && existing.key === key) {
+  // 每台设备只保留一个转码器。
+  // 之前按 key 匹配，参数不同（预热 960:30:2000000 vs MJPEG 960:24:3000000）
+  // 就会销毁重建，导致预热白做、每次连接都要重新等首帧。
+  if (existing && !existing.closed) {
     existing.touch();
     return existing;
   }
@@ -445,6 +578,10 @@ function subscribeScrcpyH264(serial, options = {}, callbacks = {}) {
       // 0. Ensure phone screen is awake
       execAdbSimple(['-s', serial, 'shell', 'input', 'keyevent', '224'], 2500).catch(() => {});
 
+      // 0. 清掉设备上残留的 scrcpy server（否则会占住编码器，导致本会话收不到任何帧）
+      await killStaleScrcpyServers(serial);
+      if (session.closed) return;
+
       // 1. Push scrcpy-server jar once per device serial + version
       const pushKey = `${serial}@${scrcpyBin.version}`;
       if (!pushedSerials.has(pushKey) || forceFresh) {
@@ -541,6 +678,7 @@ function subscribeScrcpyH264(serial, options = {}, callbacks = {}) {
 
       const broadcast = (payload, isCritical) => {
         if (session.closed) return;
+        recordFrameEvent(serial, payload.length);
         for (const s of session.subscribers) {
           if (s.closed) continue;
           s.gotLiveFrame = true;
@@ -659,4 +797,9 @@ module.exports = {
   getFastJpeg,
   subscribeJpegFrames,
   stopJpegTranscoder,
+  getFrameTimeline,
+  resetFrameTimeline,
+  resetDeviceStreams,
+  startTimelineRecorder,
+  stopTimelineRecorder,
 };

@@ -23,6 +23,9 @@ import {
 import { api } from '../api';
 import type { ReportFlow, TestReport } from '../types';
 
+/** 慢加载判定阈值（毫秒）：与后端一致，产品确认 2s */
+const SLOW_LOAD_MS = 2000;
+
 /** 应用地图尺寸常量（与 SVG 连线几何保持一致） */
 const MAP_COLS = 6;
 const MAP_CARD_W = 120;
@@ -730,6 +733,12 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                                     <div className="mt-1 inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-700">
                                       <AlertTriangle className="h-3 w-3" />
                                       打开时有空白/加载中画面
+                                    </div>
+                                  )}
+                                  {typeof step.settleMs === 'number' && step.settleMs > SLOW_LOAD_MS && (
+                                    <div className="mt-1 inline-flex items-center gap-1 rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-[10px] text-red-700">
+                                      <AlertTriangle className="h-3 w-3" />
+                                      页面加载耗时 {(step.settleMs / 1000).toFixed(1)}s，超过 {SLOW_LOAD_MS / 1000}s
                                     </div>
                                   )}
                                 </td>

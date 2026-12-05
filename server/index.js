@@ -1868,6 +1868,12 @@ const SETTLE_WINDOW_MS = 2000;
 /** 判定「这帧是不是空白 / 还没渲染完」的灰度标准差阈值（实测：坏帧 17~21，正常帧 ≥ 28）。 */
 const BLANK_FRAME_STD = 25;
 
+/**
+ * 慢加载判定阈值（毫秒）：页面渲染完成耗时超过它就记为「加载偏慢」缺陷。
+ * 2026-12-05 产品确认按 2s。
+ */
+const SLOW_LOAD_THRESHOLD_MS = 2000;
+
 let ffmpegBinary = null;
 let ffmpegResolved = false;
 
@@ -2076,6 +2082,44 @@ function isAcceptableFrame(frame, medianSize) {
 }
 
 /**
+ * 依据「画面变化时间线」计算某次跳转后画面过了多久才稳定（即页面加载耗时）。
+ *
+ * 原理：画面静止时 H.264 帧很小（实测 185~2.5KB），页面转场/重绘时帧明显变大（3.7KB~20KB）。
+ * 因此「最后一次明显变化」的时刻 ≈ 页面渲染完成、用户可以开始阅读的时刻。
+ *
+ * @returns { number|null } 稳定耗时（ms）；没有时间线时返回 null
+ */
+function computeSettleMs(timeline, actionTs, windowEndTs) {
+  if (!timeline || !timeline.length || actionTs == null) return null;
+  const sizes = timeline.map((item) => item.bytes).sort((a, b) => a - b);
+  const median = sizes[Math.floor(sizes.length / 2)] || 0;
+  // 画面静止时帧很小、页面重绘时帧明显变大（实测：静止 ~2.4KB，重绘 ~6-30KB）
+  const threshold = Math.max(4000, Math.round(median * 1.7));
+  const BURST_GAP_MS = 500;
+
+  const frames = timeline.filter(
+    (item) => item.ts >= actionTs && (windowEndTs == null || item.ts <= windowEndTs)
+  );
+  // 只看「密集段」：动作之后连续出现的显著帧组成的一段，
+  // 页面渲染完成后就转入背景动画（小帧），不再计入。
+  let last = null;
+  let prev = null;
+  for (const frame of frames) {
+    if (frame.bytes < threshold) continue;
+    if (last === null) {
+      // 第一个显著帧必须紧跟动作（600ms 内），否则说明这次点击没有明显转场
+      if (frame.ts - actionTs > 600) return null;
+    } else if (frame.ts - prev.ts > BURST_GAP_MS) {
+      break; // 密集段中断
+    }
+    last = frame;
+    prev = frame;
+  }
+  if (!last) return null;
+  return Math.max(0, last.ts - actionTs);
+}
+
+/**
  * 把执行轨迹组装成「画面 + 业务步骤」。
  *
  * 画面 = 稳定帧序列：起点（整份报告最早的一张可用帧）+ 每个成功动作之后的**第一张可用帧**。
@@ -2083,7 +2127,7 @@ function isAcceptableFrame(frame, medianSize) {
  * 这样最后一个动作也能拿到结果画面。
  * 步骤 = 每个真实动作，from / to 指向它前后的画面编号，Step 编号与业务动作因此严格 1:1。
  */
-function buildBusinessSteps(parsed) {
+function buildBusinessSteps(parsed, options = {}) {
   const frames = parsed.frames.filter((frame) => frame.screenshot);
   const chronological = frames.slice().sort((a, b) => (a.capturedAt || 0) - (b.capturedAt || 0));
 
@@ -2109,26 +2153,45 @@ function buildBusinessSteps(parsed) {
   if (startFrame) pushScreen(startFrame);
 
   const steps = [];
-  for (const action of parsed.actions) {
+  const timeline = options.timeline || null;
+  for (let actionIndex = 0; actionIndex < parsed.actions.length; actionIndex += 1) {
+    const action = parsed.actions[actionIndex];
+    const nextAction = parsed.actions[actionIndex + 1];
     const from = screens.length - 1;
     let to = from;
     let resultFrame = null;
+    let settleMs = null;
+
     if (action.executed && action.afterTs != null) {
-      // 首选「动作后已经过去 SETTLE_WINDOW_MS」的帧 —— 页面已经渲染完成
-      const settled = chronological.find(
-        (frame) => (frame.capturedAt || 0) > action.afterTs + SETTLE_WINDOW_MS && isAcceptableFrame(frame, medianSize)
-      );
-      if (settled) {
-        resultFrame = settled;
+      const windowEndTs = nextAction?.afterTs ?? null;
+      settleMs = computeSettleMs(timeline, action.afterTs, windowEndTs);
+      if (settleMs != null) {
+        // 有画面时间线：用「转场结束时刻」挑结果画面 —— 这一帧才是真正加载完成的页面
+        const settleEnd = action.afterTs + settleMs;
+        const settled = chronological.find(
+          (frame) => (frame.capturedAt || 0) >= settleEnd && isAcceptableFrame(frame, medianSize)
+        );
+        resultFrame =
+          settled ||
+          chronological.find(
+            (frame) => (frame.capturedAt || 0) > action.afterTs && isAcceptableFrame(frame, medianSize)
+          ) ||
+          null;
       } else {
-        // 兜底：没有更晚的稳定帧（例如最后一个动作）时，用动作瞬间那一帧，
-        // 但前提是它本身不是空白 / 加载中。
-        const candidates = [];
-        if (action.afterCalling) candidates.push(action.afterCalling);
-        for (const frame of chronological) {
-          if ((frame.capturedAt || 0) > action.afterTs) candidates.push(frame);
+        // 没有时间线：退化为「动作之后 ≥ SETTLE_WINDOW_MS 的第一张可用帧」
+        const settled = chronological.find(
+          (frame) => (frame.capturedAt || 0) > action.afterTs + SETTLE_WINDOW_MS && isAcceptableFrame(frame, medianSize)
+        );
+        if (settled) {
+          resultFrame = settled;
+        } else {
+          const candidates = [];
+          if (action.afterCalling) candidates.push(action.afterCalling);
+          for (const frame of chronological) {
+            if ((frame.capturedAt || 0) > action.afterTs) candidates.push(frame);
+          }
+          resultFrame = candidates.find((frame) => isAcceptableFrame(frame, medianSize)) || null;
         }
-        resultFrame = candidates.find((frame) => isAcceptableFrame(frame, medianSize)) || null;
       }
       if (resultFrame) to = pushScreen(resultFrame);
     }
@@ -2159,6 +2222,7 @@ function buildBusinessSteps(parsed) {
       errorMessage: action.errorMessage,
       loadingState,
       loadingDetail,
+      settleMs,
       title: null,
       description: '',
       businessResult: '',
@@ -2203,6 +2267,7 @@ const SEMANTIC_SYSTEM_PROMPT = [
   '如果某一项带有 loadingHint（打开瞬间是空白/加载中画面），结果要描述**最终状态**，并补充「打开时短暂白屏，稍后内容正常显示」，不要写成「内容未完全显示」。',
   '必须隐藏技术信息：不要出现 Planning、Locate、Action Space、坐标、模型、重试、截图、swipe、scroll 等词。',
   '滑动、滚动、连续上滑等底层动作要改写成「继续浏览页面内容」或「浏览到底部」。',
+  '如果某一项带有 loadTimeMs（页面渲染完成耗时），当它超过 slowThresholdMs 时，结果要写成「页面加载耗时 X.Xs（偏慢）」这类说法；未超过时写「页面正常打开」即可。',
   '不要编造输入中没有的信息。',
 ].join('\n');
 
@@ -2210,7 +2275,18 @@ app.post('/api/midscene-reports/:filename/semantics', async (req, res) => {
   const parsed = parseMidsceneReport(req.params.filename);
   if (!parsed) return res.status(404).json({ error: 'Midscene flow not found' });
 
-  const { steps } = buildBusinessSteps(parsed);
+  let timeline = null;
+  try {
+    const store = readStore();
+    const record = (store.reports || []).find((item) =>
+      String(item.midsceneReportUrl || '').endsWith(parsed.filename)
+    );
+    if (Array.isArray(record?.deviceTimeline) && record.deviceTimeline.length) {
+      timeline = record.deviceTimeline;
+    }
+  } catch {}
+
+  const { steps } = buildBusinessSteps(parsed, { timeline });
   const force = req.body?.force === true || String(req.query.force || '') === '1';
 
   if (!force) {
@@ -2244,6 +2320,8 @@ app.post('/api/midscene-reports/:filename/semantics', async (req, res) => {
     raw: step.raw,
     loadingHint:
       step.loadingState === 'blank' ? '打开该页面的瞬间画面是空白/加载中，稍后才渲染出内容' : '',
+    loadTimeMs: step.settleMs ?? null,
+    slowThresholdMs: SLOW_LOAD_THRESHOLD_MS,
   }));
 
   try {
@@ -2351,6 +2429,16 @@ async function executeLiveMidsceneRun(run, suite, modelConfig) {
     run.logs.push(`[${nowTime()}] 设备准备异常（继续执行）: ${error.message}`);
   }
 
+  // 起跑前把画面变化时间线清干净并预热 scrcpy 会话：
+  // 跑测期间并行记录「画面什么时候变、变化多大」，事后据此算出每次跳转的加载耗时。
+  // 注意：上面的设备准备会清理设备上的残留 scrcpy server（也会清掉我们自己的），
+  // 所以这里必须重建会话，否则整轮都收不到帧。
+  const timelineSerial = resolveCanonicalSerial(run.deviceSerial);
+  scrcpyStream.resetDeviceStreams(timelineSerial);
+  scrcpyStream.ensureJpegTranscoder(timelineSerial);
+  // 时间线记录器：即使会话被设备端回收也会自动重建，保证整轮都有数据
+  scrcpyStream.startTimelineRecorder(timelineSerial);
+
   const child = spawn(node22, [midsceneBin, tmpFile], {
     env,
     cwd: path.join(__dirname, '..', '.runtime', 'midscene'),
@@ -2415,6 +2503,15 @@ async function executeLiveMidsceneRun(run, suite, modelConfig) {
     adb
       .restoreDeviceAfterRun(run.deviceSerial, devicePrep.previousTimeout)
       .catch(() => {});
+    // 保存本次跑测期间的画面变化时间线（用于计算每一步的加载耗时）
+    try {
+      scrcpyStream.stopTimelineRecorder(timelineSerial);
+      run.deviceTimeline = scrcpyStream.getFrameTimeline(timelineSerial, startedMs - 2000);
+      const summaryFrames = (run.deviceTimeline || []).length;
+      if (summaryFrames > 0) {
+        run.logs.push(`[${nowTime()}] 已记录画面变化时间线 ${summaryFrames} 帧（用于计算页面加载耗时）`);
+      }
+    } catch {}
     const ok = !manuallyStopped && code === 0;
     run.durationMs = Date.now() - startedMs;
     run.finishedAt = new Date().toISOString();
@@ -2596,7 +2693,18 @@ app.get('/api/midscene-reports/:filename', (req, res) => {
 app.get('/api/midscene-reports/:filename/flow', (req, res) => {
   const parsed = parseMidsceneReport(req.params.filename);
   if (!parsed) return res.status(404).json({ error: 'Midscene flow not found' });
-  const { screens, steps } = buildBusinessSteps(parsed);
+  // 取出这次跑测期间记录的「画面变化时间线」，用于计算每一步的页面加载耗时
+  let timeline = null;
+  try {
+    const store = readStore();
+    const record = (store.reports || []).find((item) =>
+      String(item.midsceneReportUrl || '').endsWith(parsed.filename)
+    );
+    if (Array.isArray(record?.deviceTimeline) && record.deviceTimeline.length) {
+      timeline = record.deviceTimeline;
+    }
+  } catch {}
+  const { screens, steps } = buildBusinessSteps(parsed, { timeline });
   const semantics = loadReportSemantics(parsed.filename);
   const summaryMap = new Map((semantics?.steps || []).map((item) => [item.index, item]));
   const mergedSteps = steps.map((step) => {

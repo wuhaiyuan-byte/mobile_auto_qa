@@ -169,6 +169,8 @@ export interface ReportFlowStep {
   /** blank = 动作瞬间的画面还是空白/加载中（页面渲染慢） */
   loadingState?: 'ok' | 'blank' | 'unknown';
   loadingDetail?: string | null;
+  /** 页面渲染完成耗时（毫秒），来自跑测期间记录的画面变化时间线 */
+  settleMs?: number | null;
   title?: string;
   description?: string;
   businessResult?: string;

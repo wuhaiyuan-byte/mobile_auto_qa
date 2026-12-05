@@ -441,12 +441,30 @@ async function readScreenOffTimeout(serial) {
 }
 
 /**
+ * 读取设备可用内存（KB）。
+ */
+async function readDeviceMemory(serial) {
+  const res = await runAdb(['-s', String(serial), 'shell', 'cat', '/proc/meminfo'], { timeout: 6000 });
+  if (!res.ok) return null;
+  const text = String(res.stdout || '');
+  const available = /MemAvailable:\s+(\d+)/i.exec(text);
+  const total = /MemTotal:\s+(\d+)/i.exec(text);
+  return {
+    availableKb: available ? Number(available[1]) : null,
+    totalKb: total ? Number(total[1]) : null,
+  };
+}
+
+/**
  * 跑测试前的设备准备。
  *
- * 关键背景：Android 的「无线调试」在息屏一段时间后会被系统自动关闭
+ * 关键背景 1：Android 的「无线调试」在息屏一段时间后会被系统自动关闭
  * （部分机型默认开启「息屏后关闭无线调试」），表现为 adb 端口直接消失、设备变 offline。
  * 只做 wifi_sleep_policy / deviceidle 并不能阻止它 —— 必须让屏幕保持亮着。
- * 因此这里唤醒屏幕、解除锁屏并设置常亮，避免测试跑到一半设备自己掉线。
+ *
+ * 关键背景 2：设备内存吃紧时，scrcpy server 会被 OOM 杀掉（表现为设备端 app_process
+ * 直接 "Aborted"、会话连上了却一帧不发）。连续跑测后手机内存/swap 很容易被吃满，
+ * 所以跑测前要先体检并回收。
  */
 async function prepareDeviceForRun(serial) {
   const s = String(serial);
@@ -461,6 +479,21 @@ async function prepareDeviceForRun(serial) {
 
   const previousTimeout = await readScreenOffTimeout(s);
 
+  // 1) 清理设备上残留的 scrcpy server（会占住屏幕编码器，导致新会话拿不到帧）
+  await shell('清理残留 scrcpy 进程', ["pkill -f 'com.genymobile.scrcpy[.]Server'"], 6000);
+
+  // 2) 内存体检：不够就先回收，避免 scrcpy 被 OOM 杀掉
+  const memBefore = await readDeviceMemory(s);
+  let memFreed = false;
+  if (memBefore?.availableKb != null && memBefore.availableKb < 1.5 * 1024 * 1024) {
+    await runAdb(['-s', s, 'shell', 'am', 'force-stop', 'com.tencent.mm'], { timeout: 6000 });
+    await shell('清理残留 scrcpy 进程', ["pkill -f 'com.genymobile.scrcpy[.]Server'"], 6000);
+    memFreed = true;
+  }
+  const memAfter = await readDeviceMemory(s);
+
+  // 3) 回到桌面，保证每次跑测的起点一致
+  await shell('回到桌面', ['input', 'keyevent', 'KEYCODE_HOME']);
   await shell('唤醒屏幕', ['input', 'keyevent', 'KEYCODE_WAKEUP']);
   await shell('解除锁屏', ['wm', 'dismiss-keyguard']);
   await shell('充电时保持常亮', ['svc', 'power', 'stayon', 'true']);
@@ -474,14 +507,19 @@ async function prepareDeviceForRun(serial) {
 
   const failed = actions.filter((item) => !item.ok);
   const parts = actions.map((item) => `${item.label}${item.ok ? ' ✓' : ' ✗'}`);
+  const memText = memAfter?.availableKb
+    ? ` · 可用内存 ${(memAfter.availableKb / 1024 / 1024).toFixed(1)}G${memFreed ? '（已回收前台应用）' : ''}`
+    : '';
   return {
     ok: failed.length === 0,
     screenAwake,
     previousTimeout,
     actions,
+    memory: memAfter,
     message:
       `设备已就绪（${parts.join(' · ')}）` +
-      (screenAwake ? ' · 屏幕常亮 ✓' : ' · 屏幕未唤醒（可能需要手动解锁）'),
+      (screenAwake ? ' · 屏幕常亮 ✓' : ' · 屏幕未唤醒（可能需要手动解锁）') +
+      memText,
   };
 }
 
@@ -565,5 +603,6 @@ module.exports = {
   reconnectDevice,
   isDeviceOnline,
   readScreenOffTimeout,
+  readDeviceMemory,
   generateDemoScreenSvg,
 };
