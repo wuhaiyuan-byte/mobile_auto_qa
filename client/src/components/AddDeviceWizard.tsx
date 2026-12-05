@@ -326,32 +326,28 @@ export const AddDeviceWizard: React.FC<AddDeviceWizardProps> = ({
     }
   };
 
-  /** 上传配对记录后自动找 IP：扫局域网里开着 mobdev2 端口的设备 */
+  /** 上传配对记录后自动找 IP：后端按「已知 IP 优先 → 匹配不到再扫+按 plist 探测」定位 */
   const handleRegAutoFind = async () => {
     setErrorMsg('');
     setRegPhase('probing');
     try {
-      const scan = await api.iosWirelessScan();
-      const list = scan?.devices || [];
-      if (!list.length) {
+      // 不传 host —— 后端会先试已登记过的 IP，不行再扫网段并按这份 plist 认机器
+      const res = await api.iosRegisterProbe('', regUdid || undefined);
+      if (!res.ok || !res.device) {
         setRegPhase('registered');
-        setErrorMsg(scan?.message || '没扫到 iPhone，请手动填写它的 Wi-Fi IP');
+        setErrorMsg(res.message || '没找到这台 iPhone —— 请手动填写它的 Wi-Fi IP');
         return;
       }
-      // 逐个试：哪个能连上就是哪台
-      for (const d of list) {
-        const res = await api.iosRegisterProbe(d.ip, regUdid).catch(() => null);
-        if (res?.ok && res.device) {
-          setRegHost(d.ip);
-          setRegDevice(res.device);
-          setRegWda(res.wda);
-          setRegOtherApps((res.wdaCandidates || []).filter((c) => !c.isWda).slice(0, 3));
-          setRegPhase('probed');
-          return;
-        }
-      }
-      setRegPhase('registered');
-      setErrorMsg(`扫到 ${list.length} 台设备，但没一台和这份配对记录对得上 —— 请手动填写 IP`);
+      if (res.device.udid) setRegUdid(res.device.udid);
+      setRegHost(res.ip || res.device.ip || '');
+      setRegDevice({
+        name: res.device.name,
+        iosVersion: res.device.iosVersion,
+        productType: res.device.productType || res.device.model || null,
+      });
+      setRegWda(res.wda);
+      setRegOtherApps((res.wdaCandidates || []).filter((c) => !c.isWda).slice(0, 3));
+      setRegPhase('probed');
     } catch (err: any) {
       setRegPhase('registered');
       setErrorMsg(err?.message || '自动查找失败，请手动填写 IP');

@@ -167,17 +167,20 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  /** 探测设备信息与 WDA 签名 */
+  /** 探测设备信息与 WDA 签名（不传 host 则按 UDID 自动定位：已知 IP 优先 → 匹配不到再扫网段） */
   iosRegisterProbe: (host: string, udid?: string) =>
     request<{
       ok: boolean;
       message: string;
+      ip?: string;
+      via?: string;
       device: {
         name: string | null;
         iosVersion: string | null;
         udid: string | null;
         model: string | null;
         productType?: string | null;
+        ip?: string;
       } | null;
       wda: {
         bundleId: string;
@@ -194,7 +197,7 @@ export const api = {
         version: string;
         isWda: boolean;
       }[];
-    }>(`/api/ios/register/probe?host=${encodeURIComponent(host)}${udid ? `&udid=${encodeURIComponent(udid)}` : ''}`),
+    }>(`/api/ios/register/probe${host ? `?host=${encodeURIComponent(host)}` : ''}${udid ? `${host ? '&' : '?'}udid=${encodeURIComponent(udid)}` : ''}`),
 
   pairWifi: (payload: { ip: string; port: number; pairingCode: string }) =>
     request<{
@@ -247,7 +250,14 @@ export const api = {
     }),
 
   reconnectDevice: (payload: { serial?: string; ip?: string; port?: number | null; mdnsInstance?: string }) =>
-    request<{ ok: boolean; serial?: string; message: string }>('/api/devices/reconnect', {
+    request<{
+      ok: boolean;
+      serial?: string;
+      message: string;
+      /** iOS 重建隧道是异步的（30~90s），前端要轮询进度 */
+      async?: boolean;
+      connectionId?: string;
+    }>('/api/devices/reconnect', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

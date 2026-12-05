@@ -140,6 +140,22 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
         port: d.port,
         mdnsInstance: d.mdnsInstance,
       });
+
+      // iOS：重建隧道是异步的（30~90s），要等它真的建好
+      if (res.async && res.connectionId) {
+        setFeedback({ ok: true, text: res.message || '正在重建无线隧道…' });
+        const done = await waitForWirelessReady(res.connectionId);
+        if (!done.ok) {
+          setFeedback({ ok: false, text: done.message || '重建无线隧道失败' });
+          await onRefresh();
+          return;
+        }
+        setFeedback({ ok: true, text: done.message || '无线隧道已重建' });
+        await onRefresh();
+        setScreenNonce(Date.now());
+        return;
+      }
+
       setFeedback({ ok: res.ok, text: res.message });
       await onRefresh();
       setScreenNonce(Date.now());
@@ -148,6 +164,34 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
     } finally {
       setReconnectingId(null);
     }
+  };
+
+  /** 等无线隧道重建完成（轮询连接状态） */
+  const waitForWirelessReady = async (connectionId: string) => {
+    const deadline = Date.now() + 150000;
+    let lastLine = '';
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2000));
+      try {
+        const res = await api.iosWirelessStatus(connectionId);
+        const conn = res.connection;
+        if (!conn) continue;
+        const line = (conn.progress || [])[conn.progress.length - 1] || '';
+        if (line && line !== lastLine) {
+          lastLine = line;
+          setFeedback({ ok: true, text: line });
+        }
+        if (conn.state === 'ready') {
+          return { ok: true, message: `无线隧道已重建：${conn.wdaHost}:${conn.wdaPort}` };
+        }
+        if (conn.state === 'error') {
+          return { ok: false, message: conn.error || '重建无线隧道失败' };
+        }
+      } catch {
+        /* 单次失败不中断 */
+      }
+    }
+    return { ok: false, message: '重建无线隧道超时（150 秒）' };
   };
 
   const loadWirelessConnections = async () => {

@@ -563,16 +563,89 @@ app.get('/api/devices', async (_req, res) => {
 app.post('/api/devices/reconnect', async (req, res) => {
   const { serial, ip, port, mdnsInstance } = req.body || {};
   if (iosWda.isIosSerial(serial)) {
+    // iOS 的「一键重连」= 重建隧道。
+    //
+    // 原因：iOS 设备记录里的地址是**隧道地址**（ios://[fdXX::1]:8100），
+    // 而这个地址每次建隧道都会变、隧道一断就永远连不上。
+    // 所以光去 ping 旧地址必然失败 —— 必须重新建隧道拿到新地址。
+    const store = readStore();
+    const saved = (store.savedDevices || []).find((d) => d.serial === serial);
+    const udid = saved?.udid || null;
+
+    // 隧道地址还活着就直接用（别白重建一次）
     const parsed = iosWda.parseIosSerial(serial);
-    const host = ip || parsed.host;
-    const wdaPort = Number(port) || parsed.wdaPort || 8100;
-    const st = await iosWda.checkWdaStatus(host, wdaPort, 3000);
+    const currentHost = ip && !String(ip).startsWith('[') ? ip : parsed.host;
+    const currentPort = Number(port) || parsed.wdaPort || 8100;
+    const alive = await iosWda.checkWdaStatus(currentHost, currentPort, 1500);
+    if (alive.online) {
+      return res.json({
+        ok: true,
+        serial: iosWda.makeIosSerial(currentHost, currentPort),
+        message: `iOS 隧道仍在线 (${currentHost}:${currentPort} · iOS ${alive.osVersion || ''})`,
+      });
+    }
+
+    // 找设备的局域网 IP：
+    //   ① 记录里的 lanIp 优先（IP 一般不变，1 秒出结果）
+    //   ② 匹配不到再扫网段 + 按 plist 并发探测
+    const located = await iosRegister.locateDevice(udid, saved?.lanIp);
+    if (!located.ok) {
+      return res.json({
+        ok: false,
+        message: located.error || '找不到这台 iPhone —— 请在路由器上查它的 IP，或重新上传配对记录。',
+      });
+    }
+    const lanIp = located.ip;
+
+    // 重建隧道（异步：30~90s）
+    const pairing = iosWireless.hasPairingRecord(udid);
+    if (!pairing.ok) {
+      return res.json({
+        ok: false,
+        message: '这台主机没有该设备的配对记录，无法重建隧道。请重新上传 <UDID>.plist。',
+      });
+    }
+    // bundle id 沿用设备记录里的 —— 不同设备的 WDA 可能签成不同 bundle id，
+    // 换错了就起不来
+    const bundleId = saved?.wdaBundleId || located.wda?.bundleId || undefined;
+    const conn = new iosWireless.WirelessConnection({
+      host: lanIp,
+      udid: pairing.udid,
+      bundle: bundleId,
+    });
+    iosWireless.connections.set(conn.id, conn);
+    conn
+      .start()
+      .then(async () => {
+        const info = await iosWda.getIosDeviceInfo(conn.wdaHost, conn.wdaPort, 9100, {
+          udid: pairing.udid,
+          deviceName: located.device?.name,
+          productType: located.device?.productType,
+        });
+        // 把新隧道地址写回设备记录 —— 记录里的 serial 就是「当前隧道地址」
+        const st = readStore();
+        const target = (st.savedDevices || []).find((d) => d.id === saved?.id);
+        if (target) {
+          target.serial = info.serial;
+          target.ip = conn.wdaHost;
+          target.port = conn.wdaPort;
+          target.lanIp = lanIp;
+          target.udid = pairing.udid;
+          if (info.modelCode) target.modelCode = info.modelCode;
+          if (info.model) target.model = info.model;
+          if (located.wda?.bundleId) target.wdaBundleId = located.wda.bundleId;
+          writeStore(st);
+        }
+        conn.deviceInfo = { ...conn.deviceInfo, ...info };
+      })
+      .catch(() => {});
+
     return res.json({
-      ok: st.online,
-      serial: iosWda.makeIosSerial(host, wdaPort),
-      message: st.online
-        ? `iOS WDA 在线 (${host}:${wdaPort} · iOS ${st.osVersion || ''})`
-        : `无法连接 iOS WDA (${host}:${wdaPort})，请确认 Xcode 中 WebDriverAgentRunner 正在运行`,
+      ok: true,
+      async: true,
+      connectionId: conn.id,
+      serial: null,
+      message: `正在为 ${lanIp} 重建无线隧道（30~90 秒）…`,
     });
   }
   const mdns = await adb.listMdnsServices();
@@ -773,6 +846,7 @@ function saveConfirmedDeviceToStore(device) {
       serial: device.serial,
       mode: device.mode || 'wifi',
       ip: device.ip || '',
+      ...(device.lanIp ? { lanIp: device.lanIp } : {}),
       port: device.port ?? null,
       ...(device.mjpegPort ? { mjpegPort: device.mjpegPort } : {}),
       ...(deviceUdid ? { udid: deviceUdid } : {}),
@@ -996,9 +1070,15 @@ app.post('/api/ios/wireless/connect', async (req, res) => {
             name: name?.trim() || info.displayName,
             mode: 'ios-wda',
             ip: conn.wdaHost,
+            // lanIp：设备在局域网里的真实地址 —— 重建隧道要靠它。
+            // ip 存的是隧道地址（每次建隧道都变），拿它去重建隧道找不到设备。
+            lanIp: cleanHost,
             port: conn.wdaPort,
             mjpegPort: 9100,
             udid: pairing.udid,
+            // 记下这台设备上 WDA 的 bundle id —— 重建隧道时要用，
+            // 不同设备可能签成不同的 bundle id
+            ...(conn.bundle ? { wdaBundleId: conn.bundle } : {}),
           });
           conn.deviceInfo.savedId = record.id;
           // 顺手清掉失效的旧 iOS 记录（隧道地址每次都变，旧的永远连不上）
@@ -1136,15 +1216,42 @@ app.post('/api/ios/register', async (req, res) => {
 app.get('/api/ios/register/probe', async (req, res) => {
   const host = String(req.query.host || '').trim();
   const udid = String(req.query.udid || '').trim();
-  if (!host) {
-    return res.json({ ok: false, message: '请提供 iPhone 的 Wi-Fi IP' });
+  if (!host && !udid) {
+    return res.json({ ok: false, message: '请提供 iPhone 的 Wi-Fi IP 或 UDID' });
   }
-  const result = await iosRegister.probeDevice(host, udid);
+
+  // 没给 IP → 按 UDID 自动定位（已知 IP 优先，匹配不到再扫网段）
+  let result;
+  let via = '';
+  if (!host) {
+    const store = readStore();
+    const known = (store.savedDevices || []).find((d) => d.udid === udid);
+    const located = await iosRegister.locateDevice(udid, known?.lanIp);
+    if (!located.ok) {
+      return res.json({
+        ok: false,
+        message: located.error || '找不到这台设备',
+      });
+    }
+    via = located.via;
+    result = {
+      ok: true,
+      device: located.device,
+      wda: located.wda,
+      wdaCandidates: located.wdaCandidates || [],
+      error: null,
+    };
+  } else {
+    result = await iosRegister.probeDevice(host, udid);
+  }
+
   res.json({
     ok: Boolean(result.ok),
     device: result.device || null,
+    ip: result.device?.ip || host || '',
     wda: result.wda || null,
     wdaCandidates: result.wdaCandidates || [],
+    via,
     message: result.error || (result.ok ? '探测完成' : '探测失败'),
   });
 });

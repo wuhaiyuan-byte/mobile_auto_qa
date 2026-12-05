@@ -19,6 +19,7 @@ const path = require('path');
 const { execFile } = require('child_process');
 
 const { resolvePmdPython, resolvePmdBin } = require('./iosWireless');
+const { SCAN_IOS_SCRIPT, FIND_BY_UDID_SCRIPT } = require('./iosScan');
 
 // 配对记录里必须存在的字段（缺一就不是有效的 lockdown 配对记录）
 const REQUIRED_PAIR_FIELDS = [
@@ -222,6 +223,7 @@ async def probe_device():
             'udid': values.get('UniqueDeviceID'),
             'model': values.get('ProductType'),
             'productType': values.get('ProductType'),
+            'ip': host,
         }
         out['matchedRecord'] = True
         return info
@@ -287,10 +289,122 @@ print(json.dumps(out, ensure_ascii=False))
   });
 }
 
+/**
+ * 按配对记录找出设备在哪台 IP 上。
+ *
+ * 身份锚点是**配对记录本身**：只向设备提供这一份记录，设备接受它就说明
+ * 「这台机器就是它」。
+ * （MAC 这条路走不通 —— 配对记录里是出厂真实 MAC，网络上 ARP 是 iOS 随机化的
+ *   私有地址，两者对不上。）
+ *
+ * 候选 IP 来自 62078 端口扫描（只有 iPhone 开这个口，不会误报），
+ * 然后**并发**探测 —— 逐台串行试要 8 秒 × N 台，并发就一次往返。
+ */
+function findDeviceByUdid(udid) {
+  return new Promise((resolve) => {
+    // ① 候选 IP
+    execFile(
+      'python3',
+      [SCAN_IOS_SCRIPT, '--timeout', '0.4'],
+      { timeout: 120000 },
+      (scanErr, scanOut) => {
+        const ips = String(scanOut || '')
+          .split('\n')
+          .map((l) => l.trim())
+          .filter((l) => /^\d+\.\d+\.\d+\.\d+$/.test(l));
+        if (!ips.length) {
+          resolve({
+            ok: false,
+            error: '没扫到局域网里的 iPhone —— 请确认设备与本机同一网段、已开启「无线连接」',
+          });
+          return;
+        }
+
+        // ② 并发探测
+        const python = resolvePmdPython();
+        const args = [FIND_BY_UDID_SCRIPT, ...(udid ? [`udid=${udid}`] : []), ...ips];
+        execFile(python, args, { timeout: 120000 }, (err, stdout) => {
+          const text = String(stdout || '').trim().split('\n').filter(Boolean).pop() || '';
+          let parsed;
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            resolve({ ok: false, error: `探测失败${err ? `：${String(err.message).slice(0, 120)}` : ''}` });
+            return;
+          }
+          if (!parsed.ok || !parsed.device) {
+            resolve({
+              ok: false,
+              error: `扫到 ${ips.length} 台设备，但没有一台接受这份配对记录 —— 记录可能不是这台机器的`,
+              probed: parsed.probed || ips.length,
+            });
+            return;
+          }
+          resolve({
+            ok: true,
+            ip: parsed.device.ip,
+            device: parsed.device,
+          });
+        });
+      }
+    );
+  });
+}
+
+/**
+ * 定位设备在哪台 IP 上。
+ *
+ * 优先级：
+ *   ① **已知 IP 优先** —— 设备的局域网 IP 一般不变，
+ *      直接拿记录里的 lanIp 配这份 plist 试一次，1 秒内出结果。
+ *   ② 匹配不到再退回「扫网段 + 并发探测」——
+ *      只向设备提供这一份记录，设备接受它就说明「这台机器就是它」。
+ *
+ * （MAC 这条路走不通 —— 配对记录里是出厂真实 MAC，网络上 ARP 是 iOS
+ *   随机化的私有地址，两者对不上。）
+ */
+async function locateDevice(udid, knownIp) {
+  // ① 已知 IP
+  if (knownIp && /^\d+\.\d+\.\d+\.\d+$/.test(String(knownIp))) {
+    const r = await probeDevice(knownIp, udid);
+    if (r.ok && r.device) {
+      return {
+        ok: true,
+        ip: knownIp,
+        via: 'known-ip',
+        device: r.device,
+        wda: r.wda,
+        wdaCandidates: r.wdaCandidates,
+      };
+    }
+  }
+
+  // ② 退回：扫 + 并发探测
+  const found = await findDeviceByUdid(udid);
+  if (!found.ok) {
+    return { ok: false, error: found.error };
+  }
+  // 找到 IP 后再补一次完整探测（WDA / 签名）
+  const r = await probeDevice(found.ip, udid);
+  if (!r.ok) {
+    return { ok: false, error: `设备在 ${found.ip}，但读取信息失败：${r.error || '未知原因'}` };
+  }
+  return {
+    ok: true,
+    ip: found.ip,
+    via: 'scan',
+    device: r.device,
+    wda: r.wda,
+    wdaCandidates: r.wdaCandidates,
+  };
+}
+
 module.exports = {
   validatePairRecord,
   installPairRecord,
   probeDevice,
+  findDeviceByUdid,
+  locateDevice,
   udidFromFilename,
   isUdid,
   USER_PAIR_DIR,
