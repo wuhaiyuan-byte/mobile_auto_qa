@@ -160,10 +160,15 @@ export interface ReportFlowStep {
   from: number;
   to: number;
   status: 'passed' | 'failed';
+  /** 动作是否真的执行了（false = 定位失败/被取消） */
+  executed?: boolean;
   durationMs?: number | null;
-  actionCount: number;
+  actionType?: string | null;
   raw: string;
-  result?: string | null;
+  errorMessage?: string | null;
+  /** blank = 动作瞬间的画面还是空白/加载中（页面渲染慢） */
+  loadingState?: 'ok' | 'blank' | 'unknown';
+  loadingDetail?: string | null;
   title?: string;
   description?: string;
   businessResult?: string;

@@ -247,6 +247,109 @@ http://192.168.3.220:3080
 
 ---
 
+## 9. 2026-12-05 第三轮：修正「截图与步骤对不上」的根因（已完成）
+
+### 9.1 问题现象
+
+用户反馈：「进入一个画面的时候，我的截图都不是应该对应的画面」。实测确认报告里的 12 张画面里有 4 张是坏帧。
+
+### 9.2 根因（读 `@midscene/core` 源码 + 逐帧比对 34 帧实图确认）
+
+Midscene 每个动作会产生**两帧**截图：
+
+| 帧 | 来源 | 抓取时机 | 质量 |
+| :--- | :--- | :--- | :--- |
+| A | Action Space 的 `recorder`（`timing: after-calling`） | 点击**瞬间** | 坏帧：转场动画 / webview 首屏 / 空白（灰度 std 17~21） |
+| B | 之后的 Planning `recorder` / Action Space `uiContext` | 动作完成后数秒 | 好帧：已渲染（灰度 std ≥ 28） |
+
+源码 `task-runner.ts`：
+
+```js
+// Action Space 执行完立刻截图，不等页面渲染
+const screenshot = await this.captureScreenshot();
+this.attachRecorderItem(task, screenshot, 'after-calling');
+```
+
+且**下一个 `Planning` 任务的 `uiContext` 直接复用这张 A 帧**（实测两者 `screenshot.id` 完全相同）——所以 AI 看到的就是坏帧。
+
+### 9.3 真实后果（不只是显示问题）
+
+坏帧喂给 AI 之后，T24 规划任务的 thought 原文：
+
+> "The current screenshot shows a blank white page … **confirming that 专家课堂 also failed to load (same pattern as the previous two attempts)** … **Since all three core content pages under 专业喂养 failed to load**, I should now try a different navigation path"
+
+→ AI 误判 3 个页面全部加载失败（实际都正常）→ 放弃探索 → 改点「工具百宝箱」（但当前在直播间页，没有底部导航）→ Locate 失败 → Action Space `cancelled` → **「工具百宝箱」这一步根本没执行**。
+
+### 9.4 本轮改动
+
+**服务端 `server/index.js`**
+
+1. 新增 `parseMidsceneReport()`（替代 `readMidsceneFlow`）：
+   - 逐任务解析，区分「Planning 产出计划」与「Action Space 真正执行」；
+   - 每帧记录 `afterCalling` 角色与 `capturedAt`；
+   - 动作描述四级兜底：`locate.description` → `locate.prompt` → `param.description` → `output.log`；
+   - 结果按 mtime 缓存（`midsceneFlowCache`）。
+2. 新增 `measureFrameContent()`：用 ffmpeg 解码缩略图算灰度标准差，判定「空白 / 未渲染完成」（阈值 `BLANK_FRAME_STD = 25`；实测坏帧 17~21，好帧 ≥ 28）。没有 ffmpeg 时退回「JPEG 体积 vs 中位数」启发式。
+3. `buildBusinessSteps()` 重写选帧规则：
+   - 起点 = 整份报告最早的一张**可用**帧；
+   - 每个成功动作的结果画面 = **动作之后 ≥ `SETTLE_WINDOW_MS` (2000ms) 的第一张可用帧**（页面已渲染完成）；
+   - 没有更晚的帧时（例如最后一个动作）才退回「动作瞬间那一帧」，前提是它本身不空白；
+   - 动作未被执行（定位失败 / cancelled）→ `from === to`，不产生连线，步骤表如实标「未执行」。
+   - **注意**：2000ms 是**选图**用的时间窗口，不是给测试增加的等待，不会拖慢测试。
+4. 每个步骤新增 `loadingState`（`blank` / `ok`）——动作瞬间那一帧是不是空白。
+5. 修复变量遮蔽 bug：`/semantics` 里 `const parsed = extractJsonArray(content)` 覆盖了外层的 `parsed`，导致整理结果被写进 `reportSemantics["undefined"]`。
+6. `/flow` 额外返回 `frameId`，便于校验。
+
+**前端 `client/src/components/ReportsPage.tsx`**
+
+- 画面下方文案改为**到达语义**：画面 N 展示「把用户带到这个画面的那一步」的文案，截图与文案永远指向同一件事；
+- 业务步骤表新增「打开时有空白/加载中画面」琥珀色徽章；
+- 未执行的步骤显示「未执行」与失败原因。
+
+**语义整理提示词**
+
+- 输入增加 `loadingHint`（打开瞬间是空白/加载中）；
+- 要求模型结果描述**最终状态**并补充「打开时短暂白屏，稍后内容正常显示」，不要写成「内容未完全显示」。
+
+### 9.5 实测结果
+
+| 报告 | 画面 | 步骤 | 空白画面 | 映射异常 |
+| :--- | :--- | :--- | :--- | :--- |
+| `rep-1796439819596`（passed） | 11 | 11 | **0** | 0 |
+| `rep-1796439485785`（failed） | 4 | 4 | **0** | 0 |
+
+业务步骤文案与截图已逐一核对一致（例：`画面3` = 敏宝知识大全页 + 「查看敏宝知识大全」）。
+
+报告里现在会如实出现三条加载表现发现：
+
+- Step 02 查看敏宝知识大全 —— 打开时短暂白屏，稍后内容正常显示
+- Step 05 查看追长知识大全 —— 打开时短暂白屏，稍后内容正常显示
+- Step 08 查看专家课堂 —— 打开时短暂白屏，稍后内容正常显示
+
+以及一条未执行：Step 09 点击工具百宝箱标签 —— 未执行（定位失败）。
+
+### 9.6 仍未解决（需要真机 + 执行层改造）
+
+**AI 仍然会吃到坏帧**，因此仍可能误判、丢步骤。原因在 Midscene 上游：Planning 复用上一帧。
+
+- Midscene 1.18.3 **没有**原生的「等画面稳定」能力（已 grep 确认无 `waitForStable` / `isStable` / `screenStable`）。
+- 候选方案 A（推荐）：patch 沙箱内 `.runtime/midscene/node_modules/@midscene/android` 的 `screenshotBase64()`，做成「连续两帧一致才返回、上限 N ms」，并把等待时长写入 side-channel，用于精确测量加载耗时。需配套幂等 patch 脚本 + `deploy/update.sh` 自动 re-apply。
+- 候选方案 B：YAML 里在每个 AI 步骤后插 `sleep`（`test-runner-compat.js` 支持 `sleep` 节点），盲等、拿不到耗时、可能仍不够。
+- 候选方案 C：`aiWaitFor`（有 timeout、语义化），但每步多一次模型调用，且只能等「指定元素」。
+- 无论选哪个，**阈值应由产品定**：慢加载多少算缺陷（当前默认 ≤800ms 正常、≤2.5s 偏慢、>2.5s 记为缺陷）。
+
+### 9.7 本轮新增的验证脚本（`.review/`，已 gitignore）
+
+| 脚本 | 用途 |
+| :--- | :--- |
+| `frames.cjs` | 把报告里的全部截图按时间顺序抽成图片 + 元信息 |
+| `sheet.mjs` | 生成带标注的 contact sheet，用于人工核对画面 |
+| `loadtime.cjs` | 量化每次跳转的动作后首帧是否空白、持续多久 |
+| `verify-pairing.cjs` | 校验地图选中的每一帧都不是空白、步骤映射自洽 |
+| `review2.mjs` / `organize.mjs` | 浏览器端端到端回归（缩放 / 全屏 / 整理业务动作 / 刷新持久化） |
+
+---
+
 ## 8. 2026-12-05 第二轮：P0 报告产品化（已完成）
 
 ### 8.1 运行环境变更（重要）

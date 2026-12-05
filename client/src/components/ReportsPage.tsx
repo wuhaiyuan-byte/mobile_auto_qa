@@ -16,6 +16,7 @@ import {
   Maximize2,
   Minimize2,
   Sparkles,
+  AlertTriangle,
   PanelLeftClose,
   PanelLeftOpen,
 } from 'lucide-react';
@@ -249,12 +250,14 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
     return () => document.removeEventListener('fullscreenchange', onChange);
   }, []);
 
-  /** 画面下方的业务动作说明：优先使用整理后的业务语义标题（保持一句短句）。 */
+  /**
+   * 画面下方的业务动作说明。
+   * 采用「到达语义」：画面 N 展示的是「把用户带到这个画面的那一步」，
+   * 这样截图和文案永远指向同一件事（例如：敏宝知识大全的页面 + 「点击敏宝知识大全」）。
+   */
   const captionFor = (screenIndex: number) => {
-    const step = steps[screenIndex];
-    if (step) {
-      return step.title || step.description || '待整理业务说明';
-    }
+    const step = [...steps].reverse().find((item) => item.to === screenIndex && item.executed !== false);
+    if (step) return step.title || step.description || '待整理业务说明';
     if (screenIndex === 0) return '测试起点';
     return '本次测试执行完毕';
   };
@@ -714,13 +717,21 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                                   {step.description && <div className="mt-0.5 text-[11px] text-zinc-500">{step.description}</div>}
                                 </td>
                                 <td className="px-3 py-2.5 font-mono text-zinc-500">
-                                  画面 {step.from + 1} → 画面 {step.to + 1}
+                                  {step.from === step.to ? '未跳转' : `画面 ${step.from + 1} → 画面 ${step.to + 1}`}
                                 </td>
                                 <td className="px-3 py-2.5">
                                   <span className={`inline-flex items-center gap-1 ${step.status === 'failed' ? 'text-red-600' : 'text-zinc-700'}`}>
                                     {step.status === 'failed' ? <XCircle className="h-3.5 w-3.5" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
-                                    {step.businessResult || (step.status === 'failed' ? '执行失败' : '正常')}
+                                    {step.status === 'failed'
+                                      ? '未执行'
+                                      : step.businessResult || (step.loadingState === 'blank' ? '页面内容正常' : '正常')}
                                   </span>
+                                  {step.loadingState === 'blank' && (
+                                    <div className="mt-1 inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-700">
+                                      <AlertTriangle className="h-3 w-3" />
+                                      打开时有空白/加载中画面
+                                    </div>
+                                  )}
                                 </td>
                                 <td className="px-3 py-2.5 font-mono text-zinc-500">
                                   {step.durationMs ? `${(step.durationMs / 1000).toFixed(1)}s` : '-'}
@@ -770,9 +781,16 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                                 <div className="flex items-center gap-2">
                                   <span className="font-mono text-[10px] text-zinc-500">Step {String(step.index + 1).padStart(2, '0')}</span>
                                   <span className="font-semibold text-zinc-900">{step.title || '待整理'}</span>
-                                  {step.status === 'failed' && <span className="text-red-600">失败</span>}
+                                  {step.status === 'failed' && <span className="text-red-600">未执行</span>}
+                                  {step.loadingState === 'blank' && (
+                                    <span className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-700">
+                                      <AlertTriangle className="h-3 w-3" />
+                                      打开时有空白/加载中画面
+                                    </span>
+                                  )}
                                 </div>
                                 {step.description && <div className="mt-1 text-zinc-600">{step.description}</div>}
+                                {step.errorMessage && <div className="mt-1 text-[11px] text-red-600">{step.errorMessage}</div>}
                                 <div className="mt-2 font-mono text-[10px] text-zinc-400">
                                   {step.from === selectedScreen ? '从此画面出发' : '进入此画面'} ·{' '}
                                   {step.durationMs ? `${(step.durationMs / 1000).toFixed(2)}s` : '耗时未记录'}

@@ -1838,19 +1838,93 @@ async function executeDemoRun(run, suite, modelConfig) {
 }
 
 const MIDSCENE_REPORT_DIR = path.join(__dirname, '..', '.runtime', 'midscene', 'midscene_run', 'report');
+const midsceneFlowCache = new Map();
 
 /**
- * 解析 Midscene 官方 HTML 报告，抽取「真实执行轨迹」：
- * 画面节点（手机截图）+ 动作节点（AI 真实执行的动作）。
- * Planning 节点被丢弃，避免把推理过程暴露给业务读者。
+ * 判定「页面已经稳定」的等待窗口。
+ * 动作执行后，页面通常需要几百毫秒到数秒完成转场动画 / 数据加载；
+ * 取动作之后 ≥ 该窗口的帧，才能拿到真正渲染完成的画面。
+ * 注意：这是**选图**用的时间窗口，不是给测试增加的等待 —— 不会拖慢测试。
  */
-function readMidsceneFlow(reportFilename) {
+const SETTLE_WINDOW_MS = 2000;
+
+/** 判定「这帧是不是空白 / 还没渲染完」的灰度标准差阈值（实测：坏帧 17~21，正常帧 ≥ 28）。 */
+const BLANK_FRAME_STD = 25;
+
+let ffmpegBinary = null;
+let ffmpegResolved = false;
+
+/** 找到可用的 ffmpeg（用于判断截图是不是「空白 / 还没渲染完」），没有就退回体积启发式。 */
+function resolveFfmpegBinary() {
+  if (ffmpegResolved) return ffmpegBinary;
+  ffmpegResolved = true;
+  const candidates = [process.env.FFMPEG_PATH, '/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg'];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      if (fs.existsSync(candidate)) {
+        execFileSync(candidate, ['-version'], { stdio: 'ignore' });
+        ffmpegBinary = candidate;
+        break;
+      }
+    } catch {}
+  }
+  return ffmpegBinary;
+}
+
+/**
+ * 量化一张截图的内容密度。
+ * 返回 { std, bytes }：std 是灰度标准差 —— 纯色/空白页 ≈ 0~30，正常内容页 ≈ 40+。
+ * 没有 ffmpeg 时返回 null，由调用方退回 JPEG 体积启发式。
+ */
+function measureFrameContent(dataUri) {
+  const bin = resolveFfmpegBinary();
+  if (!bin || !dataUri) return null;
+  try {
+    const buffer = Buffer.from(String(dataUri).replace(/^data:image\/\w+;base64,/, ''), 'base64');
+    const raw = execFileSync(
+      bin,
+      ['-v', 'error', '-i', 'pipe:0', '-vf', 'scale=180:-1', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+      { input: buffer, maxBuffer: 8 * 1024 * 1024, stdio: ['pipe', 'pipe', 'ignore'] }
+    );
+    if (!raw.length) return null;
+    let sum = 0;
+    let sumSq = 0;
+    for (let i = 0; i < raw.length; i += 1) {
+      sum += raw[i];
+      sumSq += raw[i] * raw[i];
+    }
+    const mean = sum / raw.length;
+    const std = Math.sqrt(Math.max(0, sumSq / raw.length - mean * mean));
+    return { std: Number(std.toFixed(1)), mean: Number(mean.toFixed(1)), bytes: buffer.length };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 解析 Midscene 官方 HTML 报告。
+ *
+ * 关键认知：Midscene 每个动作会产生两帧截图 ——
+ *   - Action Space 的 recorder（timing = after-calling）：动作**执行瞬间**抓取，页面往往还没渲染完，
+ *     是「空白 / 半渲染 / 加载中」的坏帧；
+ *   - 之后的 Planning recorder / Action Space uiContext：动作完成后才抓取，才是**可用的稳定帧**。
+ * 坏帧既不能展示给读者，也是喂给下一次 Planning 的上下文 —— 会让 AI 把「还在转场」
+ * 误判成「页面加载失败」，甚至因此丢掉整个测试步骤。因此这里只把稳定帧当作画面来源。
+ */
+function parseMidsceneReport(reportFilename) {
   const safeName = path.basename(reportFilename || '');
   if (!safeName.endsWith('.html')) return null;
   const fullPath = path.join(MIDSCENE_REPORT_DIR, safeName);
   if (!fs.existsSync(fullPath)) return null;
 
+  const stat = fs.statSync(fullPath);
+  const cached = midsceneFlowCache.get(safeName);
+  if (cached && cached.mtimeMs === stat.mtimeMs) return cached.parsed;
+
   const html = fs.readFileSync(fullPath, 'utf8');
+
+  // 图片表
   const imageMap = new Map();
   const imagePattern = /<script[^>]*type="midscene-image"[^>]*data-id="([^"]+)"[^>]*>([\s\S]*?)<\/script>/gi;
   let imageMatch;
@@ -1858,10 +1932,9 @@ function readMidsceneFlow(reportFilename) {
     imageMap.set(imageMatch[1], imageMatch[2].trim());
   }
 
+  // 任务表
+  const tasks = [];
   const dumpPattern = /<script type="midscene_web_dump"[^>]*>([\s\S]*?)<\/script>/gi;
-  const nodes = [];
-  let lastScreenId = null;
-  let semanticIndex = 0;
   let dumpMatch;
   while ((dumpMatch = dumpPattern.exec(html))) {
     let dump;
@@ -1871,156 +1944,208 @@ function readMidsceneFlow(reportFilename) {
       continue;
     }
     for (const execution of dump.executions || []) {
-      let plannedAction = null;
-      for (const task of execution.tasks || []) {
-        // Planning 节点本身不对读者暴露，但它产出了「真正被执行的动作」，
-        // 需要保留给随后的真实执行节点使用。
-        if (task.type === 'Planning') {
-          const planned = Array.isArray(task.output?.actions) ? task.output.actions[0] : null;
-          if (planned) {
-            plannedAction = {
-              type: planned.type || 'Act',
-              description:
-                planned.param?.locate?.description || planned.param?.description || '',
-              log: planned.log || '',
-            };
-          }
-          continue;
-        }
-        const taskName = task.param?.dataDemand || task.param?.prompt || execution.name || task.type || 'AI 执行';
-        const beforeImage = task.uiContext?.screenshot;
-        if (beforeImage?.id && beforeImage.id !== lastScreenId && nodes[nodes.length - 1]?.kind !== 'screen') {
-          nodes.push({
-            kind: 'screen',
-            title: '业务画面',
-            screenshot: imageMap.get(beforeImage.id) || null,
-            capturedAt: beforeImage.capturedAt || task.timing?.start || null,
-          });
-          lastScreenId = beforeImage.id;
-        }
-
-        const action =
-          plannedAction?.description ||
-          plannedAction?.log ||
-          task.log?.userQuery?.action ||
-          task.log?.userQuery?.prompt ||
-          task.param?.userInstruction ||
-          task.param?.prompt ||
-          task.param?.locate?.prompt ||
-          taskName;
-        const locatedPixelResult = task.param?.locatedPixelResult || task.param?.locate?.locatedPixelResult || task.param?.locate?.locatedPixelResult;
-        nodes.push({
-          kind: 'action',
-          title: task.type === 'Insight' ? 'AI 观察与判断' : 'AI 执行动作',
-          action,
-          actionType: plannedAction?.type || null,
-          result: task.output ?? task.log?.data ?? task.log?.formatResponse?.data ?? null,
-          thought: task.thought || task.log?.taskInfo?.rawAssistantOutput?.rawValue?.content || task.log?.taskInfo?.rawAssistantOutput || null,
-          status: task.status === 'failed' || task.log?.error ? 'failed' : 'passed',
-          durationMs: task.timing?.cost || task.log?.taskInfo?.durationMs || null,
-          model: task.log?.usage?.model_name || task.log?.usage?.response_model_name || null,
-          type: task.type || task.subType || 'AI',
-          semanticIndex: semanticIndex++,
-          coordinates: locatedPixelResult?.center || null,
-          rect: locatedPixelResult?.rect || null,
-        });
-
-        for (const record of task.recorder || []) {
-          const screenshot = record.screenshot;
-          if (!screenshot?.id) continue;
-          if (screenshot.id === lastScreenId) continue;
-          nodes.push({
-            kind: 'screen',
-            title: '业务画面',
-            screenshot: imageMap.get(screenshot.id) || null,
-            capturedAt: screenshot.capturedAt || record.ts || null,
-          });
-          lastScreenId = screenshot.id;
-        }
-      }
+      for (const task of execution.tasks || []) tasks.push({ task, execution });
     }
   }
 
-  return { filename: safeName, nodes };
+  // 帧表
+  const frames = new Map();
+  const addFrame = (shot, options = {}) => {
+    if (!shot?.id) return null;
+    let frame = frames.get(shot.id);
+    if (!frame) {
+      frame = {
+        id: shot.id,
+        screenshot: imageMap.get(shot.id) || null,
+        capturedAt: shot.capturedAt || null,
+        afterCalling: false,
+        content: null,
+      };
+      frames.set(shot.id, frame);
+    }
+    if (options.afterCalling) frame.afterCalling = true;
+    return frame;
+  };
+
+  // 动作表：Planning 产出计划，Action Space 真正执行
+  const actions = [];
+  let plannedAction = null;
+  for (const { task, execution } of tasks) {
+    if (task.type === 'Planning') {
+      const planned = Array.isArray(task.output?.actions) ? task.output.actions[0] : null;
+      if (planned) {
+        plannedAction = {
+          type: planned.type || 'Act',
+          description:
+            planned.param?.locate?.description ||
+            planned.param?.locate?.prompt ||
+            planned.param?.description ||
+            planned.log ||
+            '',
+          log: planned.log || '',
+          thought: planned.thought || task.output?.thought || null,
+        };
+      }
+      // Planning 的截图是「动作完成后」抓的，属于稳定帧
+      addFrame(task.uiContext?.screenshot);
+      for (const record of task.recorder || []) addFrame(record.screenshot);
+      continue;
+    }
+
+    // Action Space：真实执行
+    const before = addFrame(task.uiContext?.screenshot);
+    let afterCalling = null;
+    let afterTs = null;
+    for (const record of task.recorder || []) {
+      const frame = addFrame(record.screenshot, { afterCalling: true });
+      if (frame && !afterCalling) {
+        afterCalling = frame;
+        afterTs = record.ts || frame.capturedAt || null;
+      }
+    }
+    const locatedPixelResult = task.param?.locatedPixelResult || task.param?.locate?.locatedPixelResult;
+    actions.push({
+      actionType: plannedAction?.type || null,
+      description:
+        plannedAction?.description ||
+        plannedAction?.log ||
+        task.log?.userQuery?.action ||
+        task.log?.userQuery?.prompt ||
+        task.param?.userInstruction ||
+        task.param?.prompt ||
+        task.param?.locate?.prompt ||
+        execution.name ||
+        task.type ||
+        'AI 执行',
+      thought: plannedAction?.thought || task.thought || null,
+      status: task.status === 'finished' ? 'passed' : 'failed',
+      executed: task.status === 'finished',
+      errorMessage: task.errorMessage || task.log?.error?.message || null,
+      durationMs: task.timing?.cost || null,
+      before,
+      afterCalling,
+      afterTs,
+      coordinates: locatedPixelResult?.center || null,
+    });
+    plannedAction = null;
+  }
+
+  const parsed = { filename: safeName, frames: [...frames.values()], actions };
+  midsceneFlowCache.set(safeName, { mtimeMs: stat.mtimeMs, parsed });
+  return parsed;
 }
 
 /**
- * 把「画面 / 动作」原始轨迹合并成「业务步骤」。
- * 规则：连续多个动作若没有产生新画面，合并为同一个业务步骤（例如连续上滑、滑动 + 观察）。
- * 每个业务步骤 = 一个真实动作组，因此 Step 编号与业务动作天然一一对应。
+ * 帧内容测量（结果缓存到帧对象上，只算一次）。
  */
-function buildBusinessSteps(nodes) {
-  const screens = [];
-  const steps = [];
-  let current = -1;
-  let pending = [];
+function frameContent(frame) {
+  if (!frame) return null;
+  if (frame.content === null || frame.content === undefined) {
+    frame.content = measureFrameContent(frame.screenshot);
+  }
+  return frame.content;
+}
 
-  const pushScreen = (node) => {
+/**
+ * 判断一帧能不能当作「结果画面」。
+ * 空白 / 仍在渲染的帧不能展示给读者（实测：坏帧灰度 std ≈ 17~21，正常帧 ≥ 35）。
+ */
+function isAcceptableFrame(frame, medianSize) {
+  if (!frame?.screenshot) return false;
+  const measured = frameContent(frame);
+  if (measured) return measured.std >= BLANK_FRAME_STD;
+  if (medianSize > 0) return frame.screenshot.length / medianSize >= 0.55;
+  return true;
+}
+
+/**
+ * 把执行轨迹组装成「画面 + 业务步骤」。
+ *
+ * 画面 = 稳定帧序列：起点（整份报告最早的一张可用帧）+ 每个成功动作之后的**第一张可用帧**。
+ * 「可用」= 非空白（页面已经渲染出来）。动作瞬间抓到的那一帧只有在它本身就是完整画面时才会被采用，
+ * 这样最后一个动作也能拿到结果画面。
+ * 步骤 = 每个真实动作，from / to 指向它前后的画面编号，Step 编号与业务动作因此严格 1:1。
+ */
+function buildBusinessSteps(parsed) {
+  const frames = parsed.frames.filter((frame) => frame.screenshot);
+  const chronological = frames.slice().sort((a, b) => (a.capturedAt || 0) - (b.capturedAt || 0));
+
+  // 帧体积中位数，作为「是否接近空白」的兜底判据
+  const sizes = chronological.map((frame) => frame.screenshot.length).sort((a, b) => a - b);
+  const medianSize = sizes.length ? sizes[Math.floor(sizes.length / 2)] : 0;
+
+  const screens = [];
+  const pushScreen = (frame) => {
+    const existing = screens.findIndex((item) => item.frameId === frame.id);
+    if (existing >= 0) return existing;
     screens.push({
       index: screens.length,
-      title: `画面 ${screens.length + 1}`,
-      screenshot: node.screenshot || null,
-      capturedAt: node.capturedAt || null,
+      frameId: frame.id,
+      screenshot: frame.screenshot,
+      capturedAt: frame.capturedAt || null,
     });
     return screens.length - 1;
   };
 
-  const buildStep = (from, to, actions) => {
-    const durationMs = actions.reduce((sum, item) => sum + (item.durationMs || 0), 0) || null;
-    const failed = actions.some((item) => item.status === 'failed');
-    const raw = actions
-      .map((item) => String(item.action || '').trim())
-      .filter(Boolean)
-      .join(' → ');
-    const actionType = actions.find((item) => item.actionType)?.actionType || null;
-    let result = null;
-    for (let i = actions.length - 1; i >= 0; i -= 1) {
-      const value = actions[i].result;
-      if (value === null || value === undefined || value === '') continue;
-      if (typeof value === 'string') {
-        result = value.trim();
+  // 起点：整份报告最早的一张可用帧
+  const startFrame = chronological.find((frame) => isAcceptableFrame(frame, medianSize));
+  if (startFrame) pushScreen(startFrame);
+
+  const steps = [];
+  for (const action of parsed.actions) {
+    const from = screens.length - 1;
+    let to = from;
+    let resultFrame = null;
+    if (action.executed && action.afterTs != null) {
+      // 首选「动作后已经过去 SETTLE_WINDOW_MS」的帧 —— 页面已经渲染完成
+      const settled = chronological.find(
+        (frame) => (frame.capturedAt || 0) > action.afterTs + SETTLE_WINDOW_MS && isAcceptableFrame(frame, medianSize)
+      );
+      if (settled) {
+        resultFrame = settled;
       } else {
-        try {
-          result = JSON.stringify(value);
-        } catch {
-          result = String(value);
+        // 兜底：没有更晚的稳定帧（例如最后一个动作）时，用动作瞬间那一帧，
+        // 但前提是它本身不是空白 / 加载中。
+        const candidates = [];
+        if (action.afterCalling) candidates.push(action.afterCalling);
+        for (const frame of chronological) {
+          if ((frame.capturedAt || 0) > action.afterTs) candidates.push(frame);
         }
+        resultFrame = candidates.find((frame) => isAcceptableFrame(frame, medianSize)) || null;
       }
-      break;
+      if (resultFrame) to = pushScreen(resultFrame);
     }
-    if (result && result.length > 160) result = `${result.slice(0, 160)}…`;
-    return {
+
+    // 「加载表现」：动作后那一瞬的画面是不是空白 / 还没渲染完
+    let loadingState = 'unknown';
+    let loadingDetail = null;
+    const instant = action.afterCalling;
+    if (instant && instant.screenshot) {
+      const measured = frameContent(instant);
+      if (measured) {
+        loadingState = measured.std < BLANK_FRAME_STD ? 'blank' : 'ok';
+      } else if (medianSize > 0) {
+        loadingState = instant.screenshot.length / medianSize < 0.55 ? 'blank' : 'ok';
+      }
+      if (loadingState === 'blank') loadingDetail = '打开时画面仍是空白/加载中';
+    }
+
+    steps.push({
       index: steps.length,
       from,
       to,
-      status: failed ? 'failed' : 'passed',
-      durationMs,
-      actionCount: actions.length,
-      actionType,
-      raw,
-      result,
+      status: action.status,
+      executed: action.executed,
+      durationMs: action.durationMs,
+      actionType: action.actionType,
+      raw: action.description,
+      errorMessage: action.errorMessage,
+      loadingState,
+      loadingDetail,
       title: null,
-      description: null,
-    };
-  };
-
-  for (const node of nodes) {
-    if (node.kind === 'screen') {
-      if (current === -1) {
-        current = pushScreen(node);
-        continue;
-      }
-      if (pending.length) {
-        steps.push(buildStep(current, screens.length, pending));
-        pending = [];
-      }
-      current = pushScreen(node);
-      continue;
-    }
-    pending.push(node);
-  }
-  if (pending.length) {
-    steps.push(buildStep(current, current, pending));
+      description: '',
+      businessResult: '',
+    });
   }
 
   return { screens, steps };
@@ -2058,20 +2183,21 @@ const SEMANTIC_SYSTEM_PROMPT = [
   'title：一句话业务动作，动词开头（进入 / 打开 / 点击 / 切换 / 查看 / 输入 / 返回 / 确认 / 校验），不超过 14 个汉字。',
   'description：补充说明用户实际完成了什么，不超过 18 个汉字，不要重复 title。',
   'result：一句话结果（页面是否正常、是否找到目标、内容是否符合预期），不超过 16 个汉字；没有任何依据时返回空字符串。',
+  '如果某一项带有 loadingHint（打开瞬间是空白/加载中画面），结果要描述**最终状态**，并补充「打开时短暂白屏，稍后内容正常显示」，不要写成「内容未完全显示」。',
   '必须隐藏技术信息：不要出现 Planning、Locate、Action Space、坐标、模型、重试、截图、swipe、scroll 等词。',
   '滑动、滚动、连续上滑等底层动作要改写成「继续浏览页面内容」或「浏览到底部」。',
   '不要编造输入中没有的信息。',
 ].join('\n');
 
 app.post('/api/midscene-reports/:filename/semantics', async (req, res) => {
-  const flow = readMidsceneFlow(req.params.filename);
-  if (!flow) return res.status(404).json({ error: 'Midscene flow not found' });
+  const parsed = parseMidsceneReport(req.params.filename);
+  if (!parsed) return res.status(404).json({ error: 'Midscene flow not found' });
 
-  const { steps } = buildBusinessSteps(flow.nodes);
+  const { steps } = buildBusinessSteps(parsed);
   const force = req.body?.force === true || String(req.query.force || '') === '1';
 
   if (!force) {
-    const existing = loadReportSemantics(flow.filename);
+    const existing = loadReportSemantics(parsed.filename);
     if (existing?.steps?.length === steps.length) {
       return res.json({ summaries: existing.steps, updatedAt: existing.updatedAt });
     }
@@ -2079,7 +2205,7 @@ app.post('/api/midscene-reports/:filename/semantics', async (req, res) => {
 
   if (!steps.length) {
     const payload = { updatedAt: new Date().toISOString(), steps: [] };
-    saveReportSemantics(flow.filename, payload);
+    saveReportSemantics(parsed.filename, payload);
     return res.json({ summaries: [] });
   }
 
@@ -2097,10 +2223,10 @@ app.post('/api/midscene-reports/:filename/semantics', async (req, res) => {
     to: step.to,
     status: step.status,
     durationMs: step.durationMs,
-    actionCount: step.actionCount,
     actionType: step.actionType,
     raw: step.raw,
-    result: step.result,
+    loadingHint:
+      step.loadingState === 'blank' ? '打开该页面的瞬间画面是空白/加载中，稍后才渲染出内容' : '',
   }));
 
   try {
@@ -2124,9 +2250,9 @@ app.post('/api/midscene-reports/:filename/semantics', async (req, res) => {
     );
     const data = JSON.parse(response.text);
     const content = data?.choices?.[0]?.message?.content || '';
-    const parsed = extractJsonArray(content);
+    const modelItems = extractJsonArray(content);
     const byIndex = new Map();
-    for (const item of parsed) {
+    for (const item of modelItems) {
       if (!Number.isInteger(item?.index)) continue;
       byIndex.set(item.index, {
         index: item.index,
@@ -2142,7 +2268,7 @@ app.post('/api/midscene-reports/:filename/semantics', async (req, res) => {
       result: byIndex.get(step.index)?.result || '',
     }));
     const saved = { updatedAt: new Date().toISOString(), steps: summaries };
-    saveReportSemantics(flow.filename, saved);
+    saveReportSemantics(parsed.filename, saved);
     return res.json({ summaries, updatedAt: saved.updatedAt });
   } catch (error) {
     return res.status(502).json({ error: `动作语意整理失败: ${error.message}` });
@@ -2425,10 +2551,10 @@ app.get('/api/midscene-reports/:filename', (req, res) => {
 });
 
 app.get('/api/midscene-reports/:filename/flow', (req, res) => {
-  const flow = readMidsceneFlow(req.params.filename);
-  if (!flow) return res.status(404).json({ error: 'Midscene flow not found' });
-  const { screens, steps } = buildBusinessSteps(flow.nodes);
-  const semantics = loadReportSemantics(flow.filename);
+  const parsed = parseMidsceneReport(req.params.filename);
+  if (!parsed) return res.status(404).json({ error: 'Midscene flow not found' });
+  const { screens, steps } = buildBusinessSteps(parsed);
+  const semantics = loadReportSemantics(parsed.filename);
   const summaryMap = new Map((semantics?.steps || []).map((item) => [item.index, item]));
   const mergedSteps = steps.map((step) => {
     const summary = summaryMap.get(step.index);
@@ -2440,8 +2566,14 @@ app.get('/api/midscene-reports/:filename/flow', (req, res) => {
     };
   });
   return res.json({
-    filename: flow.filename,
-    screens,
+    filename: parsed.filename,
+    screens: screens.map((screen) => ({
+      index: screen.index,
+      title: `画面 ${screen.index + 1}`,
+      screenshot: screen.screenshot,
+      capturedAt: screen.capturedAt,
+      frameId: screen.frameId,
+    })),
     steps: mergedSteps,
     hasSemantics: Boolean(semantics?.steps?.length),
     semanticsUpdatedAt: semantics?.updatedAt || null,
