@@ -70,9 +70,9 @@ const STEP_TYPE_META: Record<StepType, { label: string; hint: string }> = {
 
 /** 盲测档位 */
 const BLIND_TEST_DEPTHS: { key: BlindTestDepth; label: string; desc: string }[] = [
-  { key: 'light', label: '初步', desc: '快速摸底主要入口，只验证最核心的几条路径（约 2 分钟）' },
-  { key: 'medium', label: '中度', desc: '覆盖每个一级入口，每个入口验证一个代表性内容（约 4 分钟）' },
-  { key: 'deep', label: '深度', desc: '所有入口与二级页面都过一遍，每个可测点都排一步（约 8 分钟）' },
+  { key: 'light', label: '初步', desc: '快速摸底主要入口，只验证最核心的几条路径（探索约 1.5 分钟）' },
+  { key: 'medium', label: '中度', desc: '覆盖每个一级入口，每个入口验证一个代表性内容（探索约 4 分钟）' },
+  { key: 'deep', label: '深度', desc: '所有入口与二级页面都过一遍，每个可测点都排一步（探索约 8 分钟）' },
 ];
 
 const DEFAULT_POPUP_CONTEXT =

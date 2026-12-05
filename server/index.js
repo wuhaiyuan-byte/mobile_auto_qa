@@ -289,7 +289,9 @@ app.all('/api/llm-proxy/:encodedBase/*', (req, res) => {
       path: `${targetUrl.pathname}${targetUrl.search}`,
       method: req.method,
       family: 4,
-      timeout: 60000,
+      // 上游超时必须**大于** Midscene 自己的模型超时（midsceneEnv 里的 *_MODEL_TIMEOUT，默认 120s），
+      // 否则代理会先断开，Midscene 连重试的机会都没有。
+      timeout: Math.max(60000, Number(process.env.LLM_PROXY_TIMEOUT_MS) || 180000),
       headers: fwdHeaders,
     },
     (upRes) => {
@@ -300,7 +302,7 @@ app.all('/api/llm-proxy/:encodedBase/*', (req, res) => {
       upRes.pipe(res);
     }
   );
-  upReq.on('timeout', () => upReq.destroy(new Error('Upstream timeout (60s)')));
+  upReq.on('timeout', () => upReq.destroy(new Error('Upstream timeout')));
   upReq.on('error', (err) => {
     if (!res.headersSent) {
       res.status(502).json({ error: { message: `IPv4 Proxy error: ${err.message}` } });
@@ -2570,6 +2572,47 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
   const d = blindTest.getDepth(depth);
   const blocks = buildMidsceneBlocks(suite, run.deviceSerial, modelConfig);
 
+  // 计划复用（回归模式）：同主题 + 同档位已有计划时直接复用，跳过探索。
+  // 这样第二次跑同一主题就是一条**固定路径的标准回归用例**：路径一致、耗时可比、
+  // 加载耗时的冷热差异也能稳定复现。
+  const planKey = `${theme}::${d.key}`;
+  let storedPlan = null;
+  try {
+    const store = readStore();
+    storedPlan = store.blindTestPlans?.[planKey] || null;
+  } catch {}
+  if (storedPlan && blindStep.forceExplore !== true && storedPlan.steps?.length) {
+    run.logs.push(
+      `[${nowTime()}] 复用已有测试计划（${planKey}，规划于 ${storedPlan.updatedAt}）—— 回归模式，跳过探索阶段`
+    );
+    const reuseYaml = blindTest.buildExecutionYaml({
+      plannedSteps: storedPlan.steps,
+      deviceBlock: blocks.deviceBlock,
+      agentBlock: blocks.agentBlock,
+      theme,
+    });
+    const reuseExecution = await runMidscenePhase({
+      run,
+      yamlText: reuseYaml,
+      label: `③ 按计划执行 · ${storedPlan.steps.length} 步（复用计划）`,
+      tmpSuffix: 'exec',
+      modelConfig,
+    });
+    return {
+      execution: reuseExecution,
+      blind: {
+        theme,
+        depth,
+        depthLabel: d.label,
+        inventory: storedPlan.inventory || [],
+        plannedSteps: storedPlan.steps,
+        planSource: 'reused',
+        explorationReportUrl: storedPlan.explorationReportUrl || null,
+        explorationElapsedMs: 0,
+      },
+    };
+  }
+
   // ① 探索
   const exploreYaml = blindTest.buildExplorationYaml({
     theme,
@@ -2595,6 +2638,22 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
 
   // ② 规划
   const plan = await planBlindTest({ run, theme, depth, observations, modelConfig });
+
+  // 存下计划，供下次同主题回归复用
+  try {
+    const store = readStore();
+    store.blindTestPlans = store.blindTestPlans || {};
+    store.blindTestPlans[planKey] = {
+      theme,
+      depth,
+      inventory: plan.inventory,
+      steps: plan.steps,
+      explorationReportUrl: `/api/midscene-reports/${encodeURIComponent(explore.reportFile)}`,
+      updatedAt: new Date().toISOString(),
+    };
+    writeStore(store);
+    run.logs.push(`[${nowTime()}] 测试计划已保存（${planKey}），下次同主题可直接回归复用`);
+  } catch {}
 
   // ③ 执行
   const execYaml = blindTest.buildExecutionYaml({
