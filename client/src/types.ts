@@ -32,6 +32,12 @@ export interface DeviceItem {
   keepAlive?: boolean;
   /** iOS 设备 UDID —— 去重与识别同一台设备的稳定标识 */
   udid?: string;
+  /**
+   * 物理设备唯一编号（1:1）：
+   *   adb:<真序列号> / ios:<UDID> / demo:<id>
+   * 不随连接地址变化 —— 用来确认「列表里这条就是那台机器」。
+   */
+  deviceKey?: string;
   /** 真实机型名（如 iPhone / iPad Air (4th gen)） */
   model?: string;
   /** 机型代号（如 iPhone11,6 / iPad13,1） */

@@ -21,6 +21,7 @@ const iosWireless = require('./iosWireless');
 const iosRegister = require('./iosRegister');
 const iosModel = require('./iosModel');
 const iosAutoReconnect = require('./iosAutoReconnect');
+const { deviceIdentityKey } = require('./deviceIdentity');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
 const { runNativeLiveTest, normalizeChatEndpoint, postJsonIpv4 } = require('./visionRunner');
 const scrcpyStream = require('./scrcpyStream');
@@ -411,11 +412,31 @@ app.get('/api/devices', async (_req, res) => {
     return s;
   };
 
-  // Deduplicate liveRes.devices by canonical physical device key (prefer IP:port over _adb-tls-connect._tcp)
+  /**
+   * 物理设备唯一编号（1:1 的关键）。
+   *
+   * 实时发现的设备只有 serial，没有 mdnsInstance 这些附加信息，
+   * 所以这里要把 mDNS 的对应关系补上再算 —— 否则同一台手机会算出两个不同的编号，
+   * 列表里就出现两条（实测 V2417A 同时以 IP:port 和 mDNS 实例各出现一次）。
+   */
+  const identityOf = (d) => {
+    const canon = getCanonicalKey(d.serial);
+    const svc = instanceByEndpoint.get(d.serial) || endpointByInstance.get(canon);
+    const mdnsInstance = svc?.instance || (canon !== d.serial ? canon : '');
+    return deviceIdentityKey({
+      serial: d.serial,
+      mode: d.mode,
+      mdnsInstance,
+      ip: d.ip,
+    });
+  };
+
+  // Deduplicate liveRes.devices by **physical device identity**（1:1）
+  // 同一台手机可能同时以 IP:port 和 mDNS 实例出现 —— 只留一条（优先 IP:port，好连）
   const dedupedLive = [];
   const seenLiveKeys = new Map();
   for (const d of liveRes.devices || []) {
-    const key = getCanonicalKey(d.serial);
+    const key = identityOf(d);
     const prevIdx = seenLiveKeys.get(key);
     const isIpPort = /^\d{1,3}(\.\d{1,3}){3}:\d+$/.test(d.serial);
     if (prevIdx === undefined) {
@@ -433,7 +454,10 @@ app.get('/api/devices', async (_req, res) => {
   const dismissedSet = new Set(dismissedList);
   const visibleLive = dedupedLive.filter((d) => {
     const canon = getCanonicalKey(d.serial);
-    return !dismissedSet.has(d.serial) && !dismissedSet.has(canon);
+    // 按物理设备唯一编号判「已被用户删掉」——
+    // 否则它换个地址（Wi-Fi 端口变了）就会重新冒出来
+    const key = identityOf(d);
+    return !dismissedSet.has(d.serial) && !dismissedSet.has(canon) && !dismissedSet.has(key);
   });
 
   const liveMap = new Map();
@@ -443,17 +467,23 @@ app.get('/api/devices', async (_req, res) => {
     liveByCanonical.set(getCanonicalKey(d.serial), d);
   }
 
-  // Deduplicate savedDevices if duplicates of the same physical phone were previously saved
+  // Deduplicate savedDevices by **physical device identity**（1:1）
+  // 之前用 mdnsInstance || getCanonicalKey(serial) —— 同一台手机的
+  // 「IP:port 版」和「mDNS 版」算出两个不同的键，于是列表里出现两条。
   let storeDirty = false;
   const dedupedSaved = [];
   const seenSavedKeys = new Set();
   for (const s of store.savedDevices || []) {
-    const key = s.mode === 'demo' ? s.id : s.mdnsInstance || getCanonicalKey(s.serial);
+    const key = s.deviceKey || identityOf(s);
     if (seenSavedKeys.has(key)) {
       storeDirty = true;
       continue;
     }
     seenSavedKeys.add(key);
+    if (!s.deviceKey) {
+      s.deviceKey = key;
+      storeDirty = true;
+    }
     dedupedSaved.push(s);
   }
   store.savedDevices = dedupedSaved;
@@ -462,15 +492,23 @@ app.get('/api/devices', async (_req, res) => {
   for (const d of visibleLive) {
     const canon = getCanonicalKey(d.serial);
     const matchingMdns = endpointByInstance.get(canon) || instanceByEndpoint.get(d.serial);
+    // 按物理设备唯一编号匹配 —— 同一台手机无论以 IP:port 还是 mDNS 实例出现，
+    // 都对应到同一条已保存记录（1:1）
+    const liveKey = identityOf(d);
     const existing = (store.savedDevices || []).find(
       (s) =>
         s.serial === d.serial ||
+        (s.deviceKey && s.deviceKey === liveKey) ||
         (matchingMdns && s.mdnsInstance && s.mdnsInstance === matchingMdns.instance) ||
         (s.mode !== 'demo' && getCanonicalKey(s.serial) === canon)
     );
     if (existing) {
       if (d.state === 'device' && existing.serial !== d.serial) {
         existing.serial = d.serial;
+        storeDirty = true;
+      }
+      if (!existing.deviceKey) {
+        existing.deviceKey = liveKey;
         storeDirty = true;
       }
       if (matchingMdns) {
@@ -490,6 +528,7 @@ app.get('/api/devices', async (_req, res) => {
         id: `dev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         name: `${d.model}`,
         serial: d.serial,
+        deviceKey: liveKey,
         mode: d.mode,
         ip: matchingMdns?.ip || (d.mode === 'wifi' ? d.serial.split(':')[0] : ''),
         port: matchingMdns?.port || (d.mode === 'wifi' ? Number(d.serial.split(':')[1]) || 5555 : null),
@@ -531,6 +570,9 @@ app.get('/api/devices', async (_req, res) => {
         return {
           ...d,
           mode: 'ios-wda',
+          // 物理设备唯一编号（ios:<UDID>）—— 前端用它识别「还是同一台设备」，
+          // 不受隧道地址变化影响
+          deviceKey: d.deviceKey || deviceIdentityKey({ ...d, serial: d.serial }),
           // 有活跃连接时，serial 用它的实时地址（前端据此请求截图/投屏）
           serial: active?.wdaHost
             ? iosWda.makeIosSerial(active.wdaHost, active.wdaPort)
@@ -856,19 +898,22 @@ function saveConfirmedDeviceToStore(device) {
   if (!store.savedDevices) store.savedDevices = [];
   if (!store.deviceSettings) store.deviceSettings = {};
 
-  // iOS 设备的 serial 是「运行时地址」（ios://[隧道IPv6]:8100），
-  // 每次建隧道地址都变 —— 按 serial 去重永远匹配不上，
-  // 结果就是同一台设备注册一次多一条记录（列表里一堆重复 iPhone）。
-  // 所以 iOS 走 **UDID** 去重：UDID 是设备出厂就定死的，不会变。
+  // 去重按**物理设备唯一编号**（deviceIdentity.js）：
+  //   iOS     → ios:<UDID>
+  //   Android → adb:<真序列号>（USB 与 Wi-Fi 是同一个值）
+  // 不用 serial 去重 —— serial 是会变的地址（Wi-Fi 端口、隧道 IPv6），
+  // 按它去重会让同一台手机在列表里出现多条、显示设置散落在好几个 key 上。
+  const deviceKey = deviceIdentityKey(device);
   const isIosDevice = device.mode === 'ios-wda' || iosWda.isIosSerial(device.serial);
   const deviceUdid = device.udid || '';
 
   const existing = store.savedDevices.find((d) => {
-    if (isIosDevice && deviceUdid && d.udid) return d.udid === deviceUdid;
+    if (d.deviceKey && d.deviceKey === deviceKey) return true;
+    // 老数据没有 deviceKey 时，用 UDID / mdnsInstance 兜底匹配
+    if (isIosDevice && deviceUdid && d.udid === deviceUdid) return true;
     return (
       d.serial === device.serial ||
-      (device.mdnsInstance && d.mdnsInstance && d.mdnsInstance === device.mdnsInstance) ||
-      (device.ip && d.ip && d.ip === device.ip && d.mode === 'wifi')
+      (device.mdnsInstance && d.mdnsInstance && d.mdnsInstance === device.mdnsInstance)
     );
   });
 
@@ -898,6 +943,9 @@ function saveConfirmedDeviceToStore(device) {
       id: `dev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name: device.name || device.displayName || device.serial,
       serial: device.serial,
+      // 物理设备唯一编号 —— 去重、显示设置、报告归属都用它，
+      // serial 只是「当前怎么连上它」的运行时信息
+      deviceKey,
       mode: device.mode || 'wifi',
       ip: device.ip || '',
       ...(device.lanIp ? { lanIp: device.lanIp } : {}),
@@ -917,9 +965,11 @@ function saveConfirmedDeviceToStore(device) {
   }
 
   if (device.screenWidth && device.screenHeight) {
+    // 显示设置按 **deviceKey** 存 —— 之前按 serial 存，而 serial 是会变的地址
+    // （Wi-Fi 端口、隧道 IPv6），于是同一台手机攒了 8 条设置，改了却不生效。
     const prevSettings = findReusableDeviceSettings(store, device.serial) || {};
     const isIos = device.mode === 'ios-wda' || iosWda.isIosSerial(device.serial);
-    store.deviceSettings[device.serial] = {
+    store.deviceSettings[deviceKey] = {
       streamWidth: 480,
       streamFps: 30,
       streamBitrate: 2000000,
@@ -1542,6 +1592,12 @@ app.delete('/api/devices/saved/:id', async (req, res) => {
   if (mdnsInstance && !store.dismissedDevices.includes(mdnsInstance)) {
     store.dismissedDevices.push(mdnsInstance);
   }
+  // 也记下物理设备唯一编号 —— 否则它换个地址（Wi-Fi 端口变了 / 隧道重建了）
+  // 就会重新出现在列表里（用户看到的就是「删了又冒出来」）
+  const identity = deviceIdentityKey({ ...(target || {}), serial });
+  if (identity && !store.dismissedDevices.includes(identity)) {
+    store.dismissedDevices.push(identity);
+  }
   writeStore(store);
 
   // Also disconnect Wi-Fi ADB session so it doesn't linger in background
@@ -1553,15 +1609,30 @@ app.delete('/api/devices/saved/:id', async (req, res) => {
 
 function findReusableDeviceSettings(store, serial) {
   const map = store.deviceSettings || {};
-  if (map[serial]) return map[serial];
-  // Match by same physical device (mdnsInstance or IP) when Wi-Fi debugging port changes
-  const ip = String(serial).includes(':') ? String(serial).split(':')[0] : '';
-  const saved = (store.savedDevices || []).find(
-    (d) => d.serial === serial || (ip && d.ip === ip)
-  );
+
+  // ① 先按物理设备唯一编号找（这是现在的正式存储键）
+  const saved = (store.savedDevices || []).find((d) => d.serial === serial);
+  const key = deviceIdentityKey({ ...(saved || {}), serial });
+  if (map[key]) return map[key];
+
+  // ② 老数据（按 serial 存的）回退：同一台设备的任意一把旧 key
+  if (saved?.udid) {
+    for (const [k, v] of Object.entries(map)) {
+      if (k.includes(saved.udid)) return { ...v };
+    }
+  }
   if (saved?.mdnsInstance) {
     for (const [k, v] of Object.entries(map)) {
       if (k.startsWith(saved.mdnsInstance)) return { ...v };
+    }
+  }
+  if (map[serial]) return map[serial];
+  // Match by same physical device (mdnsInstance or IP) when Wi-Fi debugging port changes
+  const ip = String(serial).includes(':') ? String(serial).split(':')[0] : '';
+  const byIp = (store.savedDevices || []).find((d) => d.serial === serial || (ip && d.ip === ip));
+  if (byIp?.mdnsInstance) {
+    for (const [k, v] of Object.entries(map)) {
+      if (k.startsWith(byIp.mdnsInstance)) return { ...v };
     }
   }
   if (ip) {
@@ -3288,11 +3359,15 @@ async function executeLiveMidsceneRun(run, suite, modelConfig) {
   // 跑测期间并行记录「画面什么时候变、变化多大」，事后据此算出每次跳转的加载耗时。
   // 注意：上面的设备准备会清理设备上的残留 scrcpy server（也会清掉我们自己的），
   // 所以这里必须重建会话，否则整轮都收不到帧。
-  const timelineSerial = resolveCanonicalSerial(run.deviceSerial);
-  scrcpyStream.resetDeviceStreams(timelineSerial);
-  scrcpyStream.ensureJpegTranscoder(timelineSerial);
-  // 时间线记录器：即使会话被设备端回收也会自动重建，保证整轮都有数据
-  scrcpyStream.startTimelineRecorder(timelineSerial);
+  // iOS 设备没有 scrcpy（走 WDA 的 MJPEG），调它只会拿 ios:// 的 serial 去问 adb，
+  // 刷出一堆 "unknown host service" 报错。
+  if (!iosWda.isIosSerial(run.deviceSerial)) {
+    const timelineSerial = resolveCanonicalSerial(run.deviceSerial);
+    scrcpyStream.resetDeviceStreams(timelineSerial);
+    scrcpyStream.ensureJpegTranscoder(timelineSerial);
+    // 时间线记录器：即使会话被设备端回收也会自动重建，保证整轮都有数据
+    scrcpyStream.startTimelineRecorder(timelineSerial);
+  }
 
 
   // ===== 执行 =====

@@ -545,9 +545,24 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                             {d.online ? 'ONLINE' : d.state.toUpperCase()}
                           </span>
                         </div>
-                        <div className="text-[11px] font-mono text-zinc-500 mt-0.5 break-all">
+                        <div
+                          className="text-[11px] font-mono text-zinc-500 mt-0.5 break-all"
+                          title={
+                            d.deviceKey
+                              ? `物理设备唯一编号：${d.deviceKey}\n（连接地址会变，这个不会）`
+                              : undefined
+                          }
+                        >
                           {d.serial}
                         </div>
+                        {d.deviceKey && (
+                          <div
+                            className="text-[10px] font-mono text-zinc-400 mt-0.5 break-all"
+                            title="物理设备唯一编号 —— 用来确认「列表里这条就是那台机器」"
+                          >
+                            ID {d.deviceKey}
+                          </div>
+                        )}
                       </div>
                     </div>
 
