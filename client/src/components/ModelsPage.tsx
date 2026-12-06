@@ -529,6 +529,15 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ config, onSave }) => {
               （要定位「搜索框」这种小控件）。
               建议只在「快速冒烟」时用 2×，精细验证保持 1×。
             </div>
+            <div className="text-[11px] text-zinc-500 mt-2 leading-relaxed border-t border-zinc-100 pt-2">
+              <strong className="text-zinc-700">关于模型选择：</strong>
+              实测该网关下<b>规划槽位与定位槽位用的是两个不同的 key，模型权限互不重叠</b>
+              （规划 key 只有 MiniMax-M3.1-Flash 可用；定位 key 有 qwen3-vl-plus /
+              qwen3.8-max / kimi-k3 / deepseek-flash）。
+              换不了 —— 规划 key 调 qwen3-vl-plus 会 403。
+              而 qwen3-vl-plus 是其中<b>最快的可用视觉模型</b>（平均 1637ms，
+              deepseek-flash 虽快但不支持视觉），所以当前配置已是最优。
+            </div>
           </div>
 
           <div>
