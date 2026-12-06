@@ -86,7 +86,7 @@ export default function App() {
       } else {
         setCurrentRun((prev) => {
           // 没有活动任务了 —— 但刚跑完的那个还要留着（要看报告/回放）
-          if (prev && (prev.status === 'passed' || prev.status === 'failed' || prev.status === 'stopped')) {
+          if (prev && (prev.status === 'passed' || prev.status === 'partial' || prev.status === 'failed' || prev.status === 'stopped')) {
             return prev;
           }
           return null;

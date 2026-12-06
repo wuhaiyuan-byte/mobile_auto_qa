@@ -138,6 +138,8 @@ export interface BlindTestResult {
   /** 阶段耗时（兼容旧字段） */
   planningElapsedMs?: number;
   executionElapsedMs?: number;
+  /** 每一步的成败（--continue-on-error 下可能有步过、有步败） */
+  stepResults?: { index: number; title: string; passed: boolean; status: string }[];
 }
 
 export interface TestSuite {
@@ -168,10 +170,44 @@ export interface RunStepResult {
 export interface RunPhase {
   key: 'explore' | 'plan' | 'exec' | string;
   label: string;
-  status: 'pending' | 'running' | 'passed' | 'failed' | 'skipped';
+  status: 'pending' | 'running' | 'passed' | 'partial' | 'failed' | 'skipped';
   startedAt?: number | null;
   elapsedMs?: number;
   detail?: string;
+}
+
+/**
+ * 一次跑测的结果状态。
+ *
+ * `partial`（部分通过）= 执行阶段有步过也有步败 ——
+ * 盲测开了「失败继续」，某一步卡住不影响后面的步骤。
+ * 这种情况算 failed 会掩盖「大部分步骤其实跑通了」，所以单列一档。
+ */
+export type RunStatus = 'running' | 'paused' | 'passed' | 'partial' | 'failed' | 'stopped';
+
+/** 通过（含部分通过）算不算「跑通了」 */
+export function isRunOk(status?: RunStatus | string): boolean {
+  return status === 'passed' || status === 'partial';
+}
+
+/** 结果的中文标签 */
+export function runStatusLabel(status?: RunStatus | string): string {
+  switch (status) {
+    case 'passed':
+      return '通过';
+    case 'partial':
+      return '部分通过';
+    case 'failed':
+      return '失败';
+    case 'stopped':
+      return '已终止';
+    case 'paused':
+      return '已暂停';
+    case 'running':
+      return '运行中';
+    default:
+      return '—';
+  }
 }
 
 /** 从日志里提取出来的失败原因 + 可执行建议 */
@@ -214,7 +250,7 @@ export interface TestReport {
   deviceSerial: string;
   deviceName: string;
   executionMode: 'live' | 'demo';
-  status: 'running' | 'paused' | 'passed' | 'failed' | 'stopped';
+  status: 'running' | 'paused' | 'passed' | 'partial' | 'failed' | 'stopped';
   midsceneReportUrl?: string;
   startedAt: string;
   finishedAt: string | null;

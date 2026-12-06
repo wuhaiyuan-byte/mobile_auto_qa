@@ -1307,15 +1307,17 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                 const tone =
                   ph.status === 'passed'
                     ? 'bg-emerald-500'
-                    : ph.status === 'failed'
-                      ? 'bg-red-500'
+                    : ph.status === 'partial'
+                      ? 'bg-amber-400'
+                      : ph.status === 'failed'
+                        ? 'bg-red-500'
                       : ph.status === 'running'
                         ? 'bg-zinc-900 animate-pulse'
                         : ph.status === 'skipped'
                           ? 'bg-zinc-300'
                           : 'bg-zinc-200';
                 const mark =
-                  ph.status === 'passed' ? '✓' : ph.status === 'failed' ? '✗' : ph.status === 'skipped' ? '–' : '';
+                  ph.status === 'passed' ? '✓' : ph.status === 'partial' ? '◐' : ph.status === 'failed' ? '✗' : ph.status === 'skipped' ? '–' : '';
                 return (
                   <div key={ph.key} className="flex items-center gap-2 text-[11px]">
                     <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${tone}`} />
@@ -1325,7 +1327,9 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                           ? 'text-zinc-400'
                           : ph.status === 'failed'
                             ? 'text-red-700'
-                            : 'text-zinc-800'
+                            : ph.status === 'partial'
+                              ? 'text-amber-600'
+                              : 'text-zinc-800'
                       }`}
                     >
                       {ph.label}
@@ -1505,20 +1509,24 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                         className={`text-xs font-semibold mt-0.5 ${
                           watchedRun.status === 'passed'
                             ? 'text-emerald-700'
-                            : watchedRun.status === 'failed'
-                              ? 'text-red-700'
-                              : 'text-zinc-800'
+                            : watchedRun.status === 'partial'
+                              ? 'text-amber-600'
+                              : watchedRun.status === 'failed'
+                                ? 'text-red-700'
+                                : 'text-zinc-800'
                         }`}
                       >
                         {watchedRun.status === 'passed'
                           ? '通过'
-                          : watchedRun.status === 'failed'
-                            ? '失败'
-                            : watchedRun.status === 'paused'
-                              ? '已暂停'
-                              : watchedRun.status === 'stopped'
-                                ? '已终止'
-                                : '运行中'}
+                          : watchedRun.status === 'partial'
+                            ? '部分通过'
+                            : watchedRun.status === 'failed'
+                              ? '失败'
+                              : watchedRun.status === 'paused'
+                                ? '已暂停'
+                                : watchedRun.status === 'stopped'
+                                  ? '已终止'
+                                  : '运行中'}
                       </div>
                     </div>
                     <div className="p-2.5 rounded-md border border-zinc-200 bg-zinc-50">

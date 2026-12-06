@@ -4056,7 +4056,15 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
   const execYaml = blindTest.buildExecutionYaml({
     plannedSteps: plan.steps,
     deviceBlock: blocks.deviceBlock,
-    agentBlock: blocks.agentBlock,
+    // 执行阶段的 planning 轮次上限跟档位走。
+    // 原来写死 30 —— 模型一旦在某一步陷进去（元素找不到、页面不对），
+    // 会白白重规划 30 轮 × 十几秒 = 几百秒，然后**整个 7 步计划全废**
+    // （Midscene 默认 bail limit = 1，第一个 task 失败就 abort 整个文件）。
+    // 调小之后：卡住的步早点放弃，后面的步照跑（配合 --continue-on-error）。
+    agentBlock: {
+      ...blocks.agentBlock,
+      replanningCycleLimit: Math.max(12, d.maxCycles),
+    },
     theme,
   });
   phase('exec', '③ 按计划执行', {
@@ -4064,6 +4072,7 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
     startedAt: Date.now(),
     detail: `${plan.steps.length} 步`,
   });
+  const execLogStart = (run.logs || []).length;
   const execution = await runMidscenePhase({
     run,
     yamlText: execYaml,
@@ -4071,14 +4080,54 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
     tmpSuffix: 'exec',
     modelConfig,
   });
+
+  // 解析每一步的成败（--continue-on-error 下可能有步过、有步败）
+  //
+  // ⚠ 正则要兼容 Midscene 的输出格式：`✔︎ 1. 标题`
+  //   那个 ✔ 是 U+2714 后面跟了个**变体选择符 U+FE0E**（`✔︎`），
+  //   不处理它就一个都匹配不上。
+  const execLogs = (run.logs || []).slice(execLogStart);
+  const stepResults = [];
+  for (const line of execLogs) {
+    const m = String(line).match(/([✔✓✘✗❌])\uFE0E?\s*(\d+)\.\s*(.+?)\s*$/u);
+    if (!m) continue;
+    const idx = Number(m[2]);
+    if (!Number.isFinite(idx) || idx < 1 || idx > plan.steps.length) continue;
+    const passed = /[✔✓]/u.test(m[1]);
+    const existing = stepResults.find((x) => x.index === idx);
+    if (existing) {
+      // 同一步出现两次（重试）→ 取最后一次的结果
+      existing.passed = passed;
+      existing.status = passed ? 'passed' : 'failed';
+    } else {
+      stepResults.push({
+        index: idx,
+        title: plan.steps[idx - 1]?.title || m[3],
+        passed,
+        status: passed ? 'passed' : 'failed',
+      });
+    }
+  }
+  const passedCount = stepResults.filter((s) => s.passed).length;
+  const failedCount = stepResults.filter((s) => !s.passed).length;
+  if (stepResults.length) {
+    run.logs.push(
+      `[${nowTime()}] 执行结果：${passedCount}/${stepResults.length} 步通过` +
+        (failedCount ? `，${failedCount} 步失败（已继续跑完剩余步骤）` : '')
+    );
+  }
+
   phase('exec', '③ 按计划执行', {
-    status: execution.ok ? 'passed' : 'failed',
+    status: execution.ok ? 'passed' : failedCount && passedCount ? 'partial' : 'failed',
     elapsedMs: execution.elapsed,
-    detail: `${plan.steps.length} 步 · 退出码 ${execution.code}`,
+    detail:
+      `${plan.steps.length} 步 · 退出码 ${execution.code}` +
+      (stepResults.length ? ` · ${passedCount}/${stepResults.length} 通过` : ''),
   });
 
   return {
     execution,
+    stepResults,
     blind: {
       theme,
       depth,
@@ -4088,6 +4137,7 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
       planSource: plan.source,
       explorationReportUrl: `/api/midscene-reports/${encodeURIComponent(explore.reportFile)}`,
       explorationElapsedMs: explore.elapsed,
+      stepResults,
     },
   };
 }
@@ -4206,10 +4256,24 @@ async function executeLiveMidsceneRun(run, suite, modelConfig) {
   // 这种情况下探索本身可能「成功退出」（退出码 0），但整体仍然是失败 ——
   // 不能因为 explore.ok 为 true 就判成通过。
   const aborted = Boolean(blind?.aborted);
-  const overallOk = ok && !aborted;
+  // 「部分通过」：执行阶段有步过也有步败（--continue-on-error 的结果）。
+  // 这种情况下退出码非 0，但把它算成 failed 会掩盖「大部分步骤其实跑通了」。
+  const stepResults = blind?.stepResults || [];
+  const passedSteps = stepResults.filter((s) => s.passed).length;
+  const failedSteps = stepResults.filter((s) => !s.passed).length;
+  const isPartial = !aborted && !manuallyStopped && failedSteps > 0 && passedSteps > 0;
+  const overallOk = (ok && !aborted) || isPartial;
   run.durationMs = Date.now() - startedMs;
   run.finishedAt = new Date().toISOString();
-  run.status = manuallyStopped ? 'stopped' : overallOk ? 'passed' : 'failed';
+  run.status = manuallyStopped
+    ? 'stopped'
+    : aborted
+      ? 'failed'
+      : isPartial
+        ? 'partial'
+        : overallOk
+          ? 'passed'
+          : 'failed';
 
   const reportFile = phaseResult.reportFile;
   if (reportFile) {
@@ -4236,6 +4300,16 @@ async function executeLiveMidsceneRun(run, suite, modelConfig) {
     passRate: overallOk ? 100 : 0,
     estimatedTokens: run.steps.filter((s) => s.type !== 'runAdbShell').length * 1800,
   };
+  // 盲测的「部分通过」要体现真实步数
+  if (stepResults.length) {
+    run.summary = {
+      total: stepResults.length,
+      passed: passedSteps,
+      failed: failedSteps,
+      passRate: Math.round((passedSteps / stepResults.length) * 100),
+      estimatedTokens: run.steps.filter((s) => s.type !== 'runAdbShell').length * 1800,
+    };
+  }
   run.logs.push(
     manuallyStopped
       ? `[${nowTime()}] Midscene 已手动终止，耗时 ${(run.durationMs / 1000).toFixed(2)}s`
@@ -4260,7 +4334,20 @@ async function runMidscenePhase({ run, yamlText, label, tmpSuffix, modelConfig }
   const startedAt = Date.now();
   run.logs.push(`[${nowTime()}] ▶ ${label} 开始`);
 
-  const child = spawn(node22, [midsceneBin, tmpFile], {
+  // 执行阶段加 `--continue-on-error`：
+  //   计划里的多步在同一个 YAML 里，Midscene 默认 bail limit = 1 ——
+  //   **第一步失败就 abort 整个文件**，后面的步全都不跑。
+  //   （实测 7 步计划在第 3 步卡住 → 692 秒白烧 → 一步没成。）
+  //   开启后：卡住的步算失败，其余步照跑 → 能拿到**部分结果**。
+  //   ⚠ 只给执行阶段加 —— 探索阶段必须「失败即中止」，
+  //     否则会拿一个不可靠的探索结果去规划。
+  const cliArgs = [midsceneBin, tmpFile];
+  if (tmpSuffix === 'exec') {
+    cliArgs.push('--continue-on-error');
+    run.logs.push(`[${nowTime()}] 执行阶段启用「失败继续」：单步失败不再中断整份计划`);
+  }
+
+  const child = spawn(node22, cliArgs, {
     env,
     cwd: path.join(__dirname, '..', '.runtime', 'midscene'),
     detached: true,

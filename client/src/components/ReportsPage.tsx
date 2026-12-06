@@ -393,7 +393,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                         isSelected ? 'text-zinc-300' : 'text-zinc-500'
                       }`}
                     >
-                      <span>{r.status === 'passed' ? 'PASS' : 'FAIL'} · {r.summary.passRate}%</span>
+                      <span>{r.status === 'passed' ? 'PASS' : r.status === 'partial' ? 'PART' : 'FAIL'} · {r.summary.passRate}%</span>
                       <span>{(r.durationMs / 1000).toFixed(1)}s</span>
                     </div>
                     <div
@@ -528,7 +528,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                     <div className="p-3.5 rounded-md border border-zinc-200 bg-zinc-50">
                       <div className="text-[10px] font-mono uppercase text-zinc-500">测试结果</div>
                       <div className="text-xl font-mono font-semibold text-zinc-950 mt-1">
-                        {active.status === 'passed' ? '通过' : active.status === 'stopped' ? '已终止' : '失败'}
+                        {active.status === 'passed' ? '通过' : active.status === 'partial' ? '部分通过' : active.status === 'stopped' ? '已终止' : '失败'}
                       </div>
                     </div>
                     <div className="p-3.5 rounded-md border border-zinc-200 bg-zinc-50">
@@ -609,8 +609,10 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                               className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                                 ph.status === 'passed'
                                   ? 'bg-emerald-500'
-                                  : ph.status === 'failed'
-                                    ? 'bg-red-500'
+                                  : ph.status === 'partial'
+                                    ? 'bg-amber-400'
+                                    : ph.status === 'failed'
+                                      ? 'bg-red-500'
                                     : ph.status === 'running'
                                       ? 'bg-zinc-900'
                                       : 'bg-zinc-300'

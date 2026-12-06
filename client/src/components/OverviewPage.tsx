@@ -220,7 +220,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                           : 'border border-zinc-900 text-zinc-900'
                       }`}
                     >
-                      {r.status === 'passed' ? 'PASS' : 'FAIL'}
+                      {r.status === 'passed' ? 'PASS' : r.status === 'partial' ? 'PART' : 'FAIL'}
                     </span>
                   </div>
                   <div className="mt-1.5 flex items-center justify-between text-[11px] font-mono text-zinc-500">
