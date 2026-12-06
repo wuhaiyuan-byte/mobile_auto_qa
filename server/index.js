@@ -22,6 +22,7 @@ const iosRegister = require('./iosRegister');
 const iosModel = require('./iosModel');
 const iosAutoReconnect = require('./iosAutoReconnect');
 const { deviceIdentityKey } = require('./deviceIdentity');
+const iosWdaProxy = require('./iosWdaProxy');
 const { extractRunError, pickKeyLogLines, parsePhasesFromLogs } = require('./runDiagnostics');
 const { scalePngToJpeg } = require('./pngScaler');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
@@ -133,6 +134,29 @@ function buildEnvObject(modelConfig) {
  * 构造 Midscene YAML 的各个 block（设备 / agent / flow）。
  * 单独抽出来是为了让「盲测三段式」复用同一套设备与 agent 配置。
  */
+/**
+ * 确保某台 iOS 设备的 WDA 代理已就绪。
+ *
+ * 为什么要 await：
+ *   代理是按「隧道地址」建的，而 iOS 隧道重建后地址会变。
+ *   如果生成 YAML 时代理还没就绪（或指向旧地址），Midscene 就会
+ *   连到一个不可达的地址 —— 实测报 `connect ENETUNREACH`，
+ *   整个测试直接挂掉。
+ *   所以在跑测开始前同步等到代理就绪。
+ *
+ * @returns {Promise<{baseUrl:string, localPort:number, timeoutMs:number}|null>}
+ */
+async function ensureWdaProxyFor(serial) {
+  try {
+    if (!iosWda.isIosSerial(serial)) return null;
+    const { host, wdaPort } = iosWda.parseIosSerial(serial);
+    if (!host) return null;
+    return await iosWdaProxy.ensureIosWdaProxy(host, wdaPort);
+  } catch {
+    return null;
+  }
+}
+
 function buildMidsceneBlocks(suite, deviceSerial, modelConfig, options = {}) {
   const includeDevice = options.includeDevice !== false;
   const opts = modelConfig?.options || {};
@@ -168,14 +192,24 @@ function buildMidsceneBlocks(suite, deviceSerial, modelConfig, options = {}) {
   if (includeDevice) {
     if (isIos) {
       const { host, wdaPort } = iosWda.parseIosSerial(deviceSerial);
+      // 优先走本地代理 —— 代理层把 WebDriver 请求超时从 30 秒压到 10 秒。
+      // Midscene 的超时是硬编码的，改不了；只能在我们这一层兜住。
+      // MJPEG（9100）直连 —— 它是长连接流，不该被 HTTP 超时影响。
+      const proxy = iosWdaProxy.getIosWdaProxy(host, wdaPort);
+      const mjpegHost = iosWda.toUrlHost(host);
       deviceBlock = {
-        ios: {
-          // Midscene 内部按 `http://${wdaHost}:${wdaPort}` 拼 URL，
-          // 而无线隧道给的设备地址是 IPv6 —— URL 里的 IPv6 字面量必须带方括号，
-          // 否则 new URL() 会抛 "Invalid URL"。
-          wdaHost: iosWda.toUrlHost(host),
-          wdaPort,
-        },
+        ios: proxy
+          ? {
+              wdaBaseUrl: proxy.baseUrl,
+              wdaMjpegUrl: `http://${mjpegHost}:9100`,
+            }
+          : {
+              // Midscene 内部按 `http://${wdaHost}:${wdaPort}` 拼 URL，
+              // 而无线隧道给的设备地址是 IPv6 —— URL 里的 IPv6 字面量必须带方括号，
+              // 否则 new URL() 会抛 "Invalid URL"。
+              wdaHost: mjpegHost,
+              wdaPort,
+            },
       };
     } else {
       deviceBlock = {
@@ -3721,6 +3755,8 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
   const theme = String(blindStep.content || '').trim() || '目标应用';
   const depth = blindStep.depth || blindTest.DEFAULT_DEPTH;
   const d = blindTest.getDepth(depth);
+  // 先等 WDA 代理就绪（隧道地址变了的话要按新地址重建代理）
+  await ensureWdaProxyFor(run.deviceSerial);
   const blocks = buildMidsceneBlocks(suite, run.deviceSerial, modelConfig);
 
   // ── 阶段追踪 ────────────────────────────────────────────
@@ -3830,11 +3866,51 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
   const exploreParsed = parseMidsceneReport(explore.reportFile);
   const observations = blindTest.extractObservations(exploreParsed);
   run.logs.push(`[${nowTime()}] 探索阶段记录到 ${observations.length} 个观察点`);
-  phase('explore', '① 探索摸底', {
-    status: explore.ok ? 'passed' : 'failed',
-    elapsedMs: explore.elapsed,
-    detail: `发现 ${observations.length} 个观察点`,
-  });
+
+  // ── 中止条件 ────────────────────────────────────────────
+  // 探索失败、或探索没找到任何东西时，**不要继续规划+执行**。
+  //
+  // 为什么：实测有一次盲测，探索阶段就失败了（planning cycle limit 用完），
+  // 但平台照样拿 0 个观察点去规划，硬编出 4 个「进入 X / 看清主要入口 /
+  // 打开首个服务栏目」这种**纯靠猜**的步骤，然后老老实实跑了 883 秒
+  // —— 全部是白跑（那次总耗时 1033 秒，其中 1000 秒毫无意义）。
+  //
+  // 失败的那次只用了 24.7 秒就结束了 —— 差 42 倍。
+  const abort = (reason, detail) => {
+    run.logs.push(`[${nowTime()}] ${reason}`);
+    phase('plan', '② 规划', { status: 'skipped', elapsedMs: 0, detail });
+    phase('exec', '③ 按计划执行', { status: 'skipped', elapsedMs: 0, detail });
+    return {
+      execution: explore,
+      blind: {
+        theme,
+        depth,
+        depthLabel: d.label,
+        inventory: [],
+        plannedSteps: [],
+        planSource: 'aborted',
+        explorationReportUrl: `/api/midscene-reports/${encodeURIComponent(explore.reportFile)}`,
+        explorationElapsedMs: explore.elapsed,
+        aborted: true,
+        abortReason: reason,
+      },
+    };
+  };
+
+  if (!explore.ok) {
+    return abort(
+      `探索阶段失败（退出码 ${explore.code}），已中止后续规划与执行 —— ` +
+        `没有可靠的探索结果，硬规划出来的步骤只会是瞎猜，白白浪费十几分钟`,
+      '探索失败，已中止'
+    );
+  }
+  if (!observations.length) {
+    return abort(
+      `探索阶段没有发现任何可用内容，已中止后续规划与执行 —— ` +
+        `连入口都没找到，无从规划测试路径`,
+      '无观察点，已中止'
+    );
+  }
 
   // ② 规划
   const planStartedAt = Date.now();
@@ -3978,6 +4054,8 @@ async function executeLiveMidsceneRun(run, suite, modelConfig) {
     phaseResult = outcome.execution;
     blind = outcome.blind;
   } else {
+    // 先等 WDA 代理就绪（隧道地址变了的话要按新地址重建代理）
+    await ensureWdaProxyFor(run.deviceSerial);
     const yamlText = buildMidsceneYaml(suite, run.deviceSerial, modelConfig);
     phaseResult = await runMidscenePhase({
       run,
@@ -4010,9 +4088,14 @@ async function executeLiveMidsceneRun(run, suite, modelConfig) {
   const ok = phaseResult.ok;
   const manuallyStopped = phaseResult.manuallyStopped;
   const code = phaseResult.code;
+  // 探索阶段失败/无观察点 → 主动中止（没跑成任何测试步骤）
+  // 这种情况下探索本身可能「成功退出」（退出码 0），但整体仍然是失败 ——
+  // 不能因为 explore.ok 为 true 就判成通过。
+  const aborted = Boolean(blind?.aborted);
+  const overallOk = ok && !aborted;
   run.durationMs = Date.now() - startedMs;
   run.finishedAt = new Date().toISOString();
-  run.status = manuallyStopped ? 'stopped' : ok ? 'passed' : 'failed';
+  run.status = manuallyStopped ? 'stopped' : overallOk ? 'passed' : 'failed';
 
   const reportFile = phaseResult.reportFile;
   if (reportFile) {
@@ -4022,25 +4105,29 @@ async function executeLiveMidsceneRun(run, suite, modelConfig) {
 
   const avgMs = Math.round(run.durationMs / Math.max(1, run.steps.length));
   run.steps.forEach((s) => {
-    s.status = ok ? 'passed' : 'failed';
+    s.status = overallOk ? 'passed' : 'failed';
     s.durationMs = avgMs;
     s.message = manuallyStopped
       ? '任务已手动终止'
-      : ok
-      ? '官方 Midscene 执行通过（可点击上方打开官方截图回放）'
-      : `官方 Midscene 退出码 ${code}，请查看日志或官方回放报告`;
+      : aborted
+        ? blind?.abortReason || '探索阶段未能产出可用结果，已中止本次测试'
+        : overallOk
+          ? '官方 Midscene 执行通过（可点击上方打开官方截图回放）'
+          : `官方 Midscene 退出码 ${code}，请查看日志或官方回放报告`;
   });
   run.summary = {
     total: run.steps.length,
-    passed: ok ? run.steps.length : 0,
-    failed: ok ? 0 : run.steps.length,
-    passRate: ok ? 100 : 0,
+    passed: overallOk ? run.steps.length : 0,
+    failed: overallOk ? 0 : run.steps.length,
+    passRate: overallOk ? 100 : 0,
     estimatedTokens: run.steps.filter((s) => s.type !== 'runAdbShell').length * 1800,
   };
   run.logs.push(
     manuallyStopped
       ? `[${nowTime()}] Midscene 已手动终止，耗时 ${(run.durationMs / 1000).toFixed(2)}s`
-      : `[${nowTime()}] Midscene 执行结束，退出码: ${code}，总耗时 ${(run.durationMs / 1000).toFixed(2)}s`
+      : aborted
+        ? `[${nowTime()}] 已在探索阶段中止（未执行任何测试步骤），耗时 ${(run.durationMs / 1000).toFixed(2)}s`
+        : `[${nowTime()}] Midscene 执行结束，退出码: ${code}，总耗时 ${(run.durationMs / 1000).toFixed(2)}s`
   );
 
   const store = readStore();

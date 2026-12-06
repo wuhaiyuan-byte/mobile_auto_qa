@@ -339,6 +339,28 @@ class WirelessConnection extends EventEmitter {
     this.wdaPort = port;
     this._say(`WDA 已就绪：${this.wdaHost}:${this.wdaPort}`);
 
+    // 起一个本地代理指向这台设备的 WDA。
+    // 作用：把 Midscene 的 WebDriver 请求超时从硬编码的 30 秒压到 10 秒
+    // （实测 iOS 上 getWindowSize 正常 0.5s，30 秒是偶发卡死时的兜底，
+    //   一旦触发就是「30 秒 + 重试 30 秒」，一个动作吃掉一分钟）。
+    // 提前起好，跑测时就直接能用（否则第一次会回退直连）。
+    try {
+      const proxy = require('./iosWdaProxy');
+      proxy
+        .ensureIosWdaProxy(this.deviceAddress || this.wdaHost, this.wdaPort)
+        .then((p) => {
+          if (p) this._say(`已启用 WDA 请求代理（超时 ${p.timeoutMs}ms）：${p.baseUrl}`);
+        })
+        .catch(() => {});
+    } catch {}
+
+    // 把这条连接登记给代理层 —— 隧道重建后地址会变，
+    // 代理靠这个映射把请求转到**当前**地址，而不是死绑旧地址。
+    try {
+      const proxy = require('./iosWdaProxy');
+      proxy.registerConnectionTarget(this.udid, this.deviceAddress || this.wdaHost, this.wdaPort);
+    } catch {}
+
     // 兜底：wifi.sh 的输出若没解析出来，用与 wda-http.py 相同规则反推
     if (!this.deviceAddress) {
       const detected = detectTunnelDeviceAddress();
