@@ -167,6 +167,15 @@ async function resolveAndroidEndpoint(serial) {
       : services.find((x) => x.isConnectable && isIpPort && x.ip === s.split(':')[0]);
     if (svc?.ip && svc?.port) {
       const endpoint = `${svc.ip}:${svc.port}`;
+      // ⚠ 必须先 `adb connect` 建立这个 transport！
+      //   平台平时是用 mDNS 名连的，adb server 里登记的是 **mDNS 名**，
+      //   没有 IP:port 这一条 —— Midscene 拿 IP:port 去 `adb -s` 会报 not found。
+      const cw = await adb.connectWifi(svc.ip, svc.port).catch((e) => ({ ok: false, message: e.message }));
+      if (!cw?.ok) {
+        console.error(
+          `[android-endpoint] ${serial} → ${endpoint} | adb connect 失败: ${String(cw?.message || '').slice(0, 120)}`
+        );
+      }
       androidEndpointCache.set(s, endpoint);
       return endpoint;
     }
