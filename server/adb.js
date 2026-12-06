@@ -165,6 +165,30 @@ async function disconnectWifi(target) {
   };
 }
 
+/**
+ * 用 **mDNS 实例名**直连一台设备。
+ *
+ * 为什么需要这条路：
+ * Android 无线调试的端口是手机端**随机分配**的，而且 vivo 等机型会
+ * **周期性重启无线调试服务并换端口**（实测 33325 → 41733 → 45773）。
+ * 记 IP:port 必然过时。
+ *
+ * 而 mDNS 实例名（`adb-XXX._adb-tls-connect._tcp`）**不含端口**，
+ * 由 adb 自己解析出当前端口 —— 所以端口变了也不用管。
+ *
+ * 注意：必须先 `adb connect` 建立 transport，
+ * 之后 `adb -s <mDNS名>` 才能正常操作（否则报 device not found）。
+ */
+async function connectWifiByMdnsName(mdnsName) {
+  const name = String(mdnsName || '').trim();
+  if (!name) return { ok: false, message: '空的 mDNS 实例名' };
+  const res = await runAdb(['connect', name], { timeout: 10000 });
+  const output = `${res.stdout} ${res.stderr}`.trim();
+  // "already connected to ..." / "connected to ..." 都算成功
+  const ok = res.ok && !/failed to connect|unable to connect|error:/i.test(output);
+  return { ok, message: output || `已连接 ${name}` };
+}
+
 async function enableTcpip(serial, port = 5555) {
   const portNum = Number(port);
   if (!serial || !Number.isInteger(portNum) || portNum <= 0 || portNum > 65535) {
@@ -395,31 +419,128 @@ async function getDeviceInfo(serial) {
   };
 }
 
+/**
+ * 确保设备屏幕是亮的（保持无线调试会话的活性）。
+ *
+ * 为什么需要：
+ * vivo 这类机型在**熄屏一段时间后会自己关掉无线调试**（端口随之重置），
+ * 设备就从 adb 里消失了 → 预览黑屏、跑测中断。
+ * 而 `settings put system screen_off_timeout 2147483647` 在 vivo 上会被钳制
+ * （读回仍是 1800000 = 30 分钟），`svc power stayon true` 又要求设备在充电
+ * （测试机通常没插电）→ 两条常规路都失效。
+ *
+ * 可靠做法：定期发 `input keyevent KEYCODE_WAKEUP`（224）。
+ * 这会重置系统的 user-activity 计时器 —— 只要每轮都发，屏幕就不会进入休眠，
+ * 无线调试也就不会被系统回收。
+ *
+ * @returns {Promise<{ok:boolean, wasAsleep:boolean, error?:string}>}
+ */
+async function keepScreenAwake(serial) {
+  const s = String(serial);
+  try {
+    const wake = await runAdb(
+      ['-s', s, 'shell', 'dumpsys power | grep -oE "mWakefulness=[A-Za-z]+"'],
+      { timeout: 6000 }
+    );
+    const state = (wake.stdout || '').trim();
+    // 已经是 Awake 就什么都不做 —— 不打扰用户
+    if (state && !/Asleep/.test(state)) {
+      return { ok: true, wasAsleep: false };
+    }
+    const wakeRes = await runAdb(['-s', s, 'shell', 'input keyevent 224'], { timeout: 6000 });
+    if (!wakeRes.ok) {
+      return { ok: false, wasAsleep: true, error: (wakeRes.stderr || wakeRes.stdout || '').trim() };
+    }
+    return { ok: true, wasAsleep: true };
+  } catch (err) {
+    return { ok: false, wasAsleep: false, error: err?.message || String(err) };
+  }
+}
+
 async function setKeepAlive(serial, enabled) {
   const s = String(serial);
   if (enabled) {
-    const [wifiRes, idleRes] = await Promise.all([
+    // 关键：**不让屏幕自动熄灭**，并且**不让 Wi-Fi 在息屏后被挂起**。
+    //
+    // vivo 这类机器息屏后系统会直接关掉「无线调试」，端口随之重置，
+    // 于是设备就从 adb 里消失了（预览黑屏、跑测中断）。
+    // 只做 wifi_sleep_policy=2 + 关 Doze 不够 —— 屏幕一黑，无线调试照样被关。
+    //
+    // wifi_suspend_optimizations=0 是 Android 12+ 的关键项：
+    // 默认（未设置）允许在息屏后**挂起 Wi-Fi** → TCP 连接断 → adb 掉线。
+    // 设备上的 dumpsys wifi 能直接看到 `CMD_SET_SUSPEND_OPT_ENABLED 1`（挂起动作）。
+    const [wifiRes, idleRes, timeoutRes, stayOnRes, suspendRes] = await Promise.all([
       runAdb(['-s', s, 'shell', 'settings', 'put', 'global', 'wifi_sleep_policy', '2'], { timeout: 6000 }),
       runAdb(['-s', s, 'shell', 'dumpsys', 'deviceidle', 'disable'], { timeout: 6000 }),
+      runAdb(['-s', s, 'shell', 'settings', 'put', 'system', 'screen_off_timeout', '2147483647'], {
+        timeout: 6000,
+      }),
+      runAdb(['-s', s, 'shell', 'svc', 'power', 'stayon', 'true'], { timeout: 6000 }),
+      runAdb(['-s', s, 'shell', 'settings', 'put', 'global', 'wifi_suspend_optimizations', '0'], {
+        timeout: 6000,
+      }),
     ]);
-    const wifiOk = wifiRes.ok && !/SecurityException|Permission denial|error:/i.test(`${wifiRes.stdout} ${wifiRes.stderr}`);
-    const idleOk = idleRes.ok && !/SecurityException|Permission denial|error:/i.test(`${idleRes.stdout} ${idleRes.stderr}`);
+    const denied = (r) => /SecurityException|Permission denial|error:/i.test(`${r.stdout} ${r.stderr}`);
+    const wifiOk = wifiRes.ok && !denied(wifiRes);
+    const idleOk = idleRes.ok && !denied(idleRes);
+    const timeoutOk = timeoutRes.ok && !denied(timeoutRes);
+    const stayOnOk = stayOnRes.ok && !denied(stayOnRes);
+    const suspendOk = suspendRes.ok && !denied(suspendRes);
+
+    // ⚠ 关键：**读回**实际值，别只看命令返回码。
+    // vivo 会把 screen_off_timeout 钳制到 1800000（30 分钟），
+    // 写入返回「成功」但读回还是 30 分钟 —— 只看返回码会误报「屏幕不再自动熄灭 ✓」。
+    let realTimeout = '';
+    try {
+      const back = await runAdb(
+        ['-s', s, 'shell', 'settings get system screen_off_timeout'],
+        { timeout: 6000 }
+      );
+      realTimeout = (back.stdout || '').trim();
+    } catch {}
+    const timeoutEffective = timeoutOk && /^\d+$/.test(realTimeout) && Number(realTimeout) >= 3600000;
+
     const parts = [];
     parts.push(wifiOk ? 'Wi-Fi 息屏不断连 ✓' : 'Wi-Fi 策略受限');
+    parts.push(suspendOk ? '息屏不挂起 Wi-Fi ✓' : 'Wi-Fi 挂起限制');
     parts.push(idleOk ? 'Doze 打盹已关闭 ✓' : 'Doze 关闭受限');
+    if (timeoutEffective) {
+      parts.push('屏幕不再自动熄灭 ✓');
+    } else if (realTimeout && /^\d+$/.test(realTimeout)) {
+      // 被 ROM 钳制了 —— 用「唤醒保活」兜底（见 keepScreenAwake）
+      const mins = Math.round(Number(realTimeout) / 60000);
+      parts.push(`屏幕超时被系统限制为 ${mins} 分钟（改用唤醒保活兜底）`);
+    } else {
+      parts.push('屏幕超时设置受限（改用唤醒保活兜底）');
+    }
+    if (stayOnOk) parts.push('充电时保持常亮 ✓');
+    parts.push('熄屏自动唤醒保活 ✓');
     parts.push('45s 无感心跳已开启 ✓');
     return {
       ok: true,
       wifiOk,
       idleOk,
+      timeoutOk: timeoutEffective,
+      timeoutReal: realTimeout,
+      stayOnOk,
       message: `防休眠保活已开启（${parts.join(' · ')}）`,
     };
   } else {
+    // 关闭时把屏幕超时恢复成系统默认（原来记的值优先）
+    const restore = await readScreenOffTimeout(s);
     const idleRes = await runAdb(['-s', s, 'shell', 'dumpsys', 'deviceidle', 'enable'], { timeout: 6000 });
+    const restored =
+      restore && restore !== 'null' && restore !== 'undefined'
+        ? await runAdb(
+            ['-s', s, 'shell', 'settings', 'put', 'system', 'screen_off_timeout', String(restore)],
+            { timeout: 6000 }
+          )
+        : { ok: false };
     return {
       ok: true,
       message: idleRes.ok
-        ? '已关闭防休眠保活，并恢复系统默认 Doze 省电策略'
+        ? '已关闭防休眠保活，恢复系统默认 Doze 省电策略' +
+          (restored.ok ? ' 与屏幕超时' : '（屏幕超时未能恢复）')
         : '已关闭防休眠保活（停止后台心跳）',
     };
   }
@@ -539,11 +660,66 @@ async function restoreDeviceAfterRun(serial, previousTimeout) {
 
 /**
  * 设备掉线后自动重连。
- * 先用记录里的 ip:port 直连；端口变了（手机重开无线调试会随机换端口）就用 mDNS 重新发现。
+ *
+ * 为什么要这么多层：
+ * vivo 这类机型会**周期性重启无线调试并换一个随机端口**
+ * （实测 33325 → 41733 → 45773，每次间隔 18-20 分钟）。
+ * 记录里的 ip:port 于是很快失效，直连必然失败。
+ *
+ * 三层策略：
+ *   ① 用记录里的 ip:port 直连 —— 最快，端口没变时命中
+ *   ② 用 **mDNS 实例名**直连 —— 实例名（adb-XXX._adb-tls-connect._tcp）
+ *      **不含端口**，端口变了也认得出同一台设备；由 adb 自己解析当前端口
+ *   ③ 扫 mDNS 服务列表拿到当前 ip:port 再连 —— 兜底
+ *
+ * ② 是关键：它把「端口变了」这个问题从根上消掉了。
  */
 async function reconnectDevice(record) {
   if (!record) return { ok: false, message: '没有设备记录' };
 
+  // ① mDNS 实例名直连 —— **抗端口变化**，放最前面
+  //
+  // 为什么优先：Android 无线调试的端口是手机端随机分配的，
+  // vivo 等机型掉线重连时会换一个端口（实测 33325 → 41733 → 45773）。
+  // 记下来的 ip:port 很可能已经过期，直连必然失败。
+  // 而 mDNS 实例名（adb-XXX._adb-tls-connect._tcp）**不含端口**，
+  // 由 adb 自己解析出当前端口 —— 永远有效。
+  const instance = String(record.mdnsInstance || '').trim();  if (instance) {
+    const mdnsSerial = instance.includes('._adb-tls-connect._tcp')
+      ? instance
+      : `${instance}._adb-tls-connect._tcp`;
+    const res = await connectWifiByMdnsName(mdnsSerial);
+    if (res.ok) {
+      // adb 的 transport 可能在设备换端口后变成「僵尸」：
+      // connect 回「already connected」但实际不通 → 探活，不通就强制重连
+      const alive = await runAdb(['-s', mdnsSerial, 'shell', 'echo ok'], { timeout: 6000 })
+        .then((r) => r.ok && /ok/.test(r.stdout || ''))
+        .catch(() => false);
+      if (!alive) {
+        await runAdb(['disconnect', mdnsSerial], { timeout: 6000 }).catch(() => {});
+        await connectWifiByMdnsName(mdnsSerial).catch(() => {});
+      }
+      // 拿当前真实端口（mDNS 列表里会有）
+      let ip = record.ip || '';
+      let port = record.port || 0;
+      try {
+        const mdns = await listMdnsServices();
+        const svc = (mdns.services || []).find((s) => s.instance === instance);
+        if (svc?.ip) ip = svc.ip;
+        if (svc?.port) port = svc.port;
+      } catch {}
+      return {
+        ok: true,
+        endpoint: ip && port ? `${ip}:${port}` : mdnsSerial,
+        ip,
+        port,
+        mdnsInstance: instance,
+        via: 'mdns-name',
+      };
+    }
+  }
+
+  // ② 用记录里的 ip:port 直连
   if (record.ip && record.port) {
     const direct = await connectWifi(record.ip, record.port);
     if (direct.ok) {
@@ -551,6 +727,7 @@ async function reconnectDevice(record) {
     }
   }
 
+  // ③ 扫 mDNS 服务列表
   const mdns = await listMdnsServices();
   const services = (mdns.services || []).filter((item) => item.isConnectable);
   const target =
@@ -589,6 +766,7 @@ module.exports = {
   listLiveDevices,
   listMdnsServices,
   connectWifi,
+  connectWifiByMdnsName,
   pairWifi,
   disconnectWifi,
   enableTcpip,
@@ -598,6 +776,7 @@ module.exports = {
   getScreenSize,
   getDeviceInfo,
   setKeepAlive,
+  keepScreenAwake,
   pingHeartbeat,
   prepareDeviceForRun,
   restoreDeviceAfterRun,

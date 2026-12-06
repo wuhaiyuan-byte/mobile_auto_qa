@@ -557,14 +557,22 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                           </span>
                         </div>
                         <div
-                          className="text-[11px] font-mono text-zinc-500 mt-0.5 break-all"
+                          className="text-[11px] text-zinc-500 mt-0.5 leading-relaxed"
                           title={
                             d.deviceKey
                               ? `物理设备唯一编号：${d.deviceKey}\n（连接地址会变，这个不会）`
                               : undefined
                           }
                         >
-                          {d.serial}
+                          {d.online ? (
+                            <span className="font-mono">{d.serial}</span>
+                          ) : (
+                            <span>
+                              已离线 —— 需在手机上
+                              <strong className="text-zinc-400">点亮解锁并确认无线调试开启</strong>
+                              ，然后点右侧「重连」
+                            </span>
+                          )}
                         </div>
                         {d.deviceKey && (
                           <div
@@ -904,7 +912,17 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                       <Wifi className="w-7 h-7 text-zinc-500" />
                       <div className="text-sm font-medium text-white">设备当前已离线</div>
                       <div className="text-[11px] text-zinc-400 leading-relaxed">
-                        请确认手机已开启「无线调试」后直接点击下方重连（免二次配对）
+                        {activeDevice.mode === 'wifi' ? (
+                          <>
+                            <p className="mb-1">
+                              部分机型（如 vivo）在<strong className="text-zinc-300">熄屏后会由系统关闭无线调试</strong>，
+                              这时任何工具都连不上，必须先在手机上重新开启。
+                            </p>
+                            <p>请先<strong className="text-zinc-300">点亮并解锁手机</strong>，确认「无线调试」开关仍打开，再点下方重连。</p>
+                          </>
+                        ) : (
+                          <>请确认手机已开启「无线调试」后直接点击下方重连（免二次配对）</>
+                        )}
                       </div>
                       <button
                         onClick={() => handleReconnectDevice(activeDevice)}

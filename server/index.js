@@ -405,45 +405,84 @@ async function resolveLiveSerial(serial, { allowConnect = true } = {}) {
   if (!s) return s;
   try {
     const ipOf = (x) => String(x || '').match(/^(\d{1,3}(?:\.\d{1,3}){3})/)?.[1] || '';
+    const wantIp = ipOf(s);
 
-    // ① adb 当前已连接的：精确匹配 / 按 IP 匹配
+    // ① **mDNS 实例名** —— 不含端口的稳定端点
+    //
+    // 为什么放第一位：Android 无线调试的端口是手机端随机分配的，
+    // vivo 等机型掉线重连时会换一个端口（实测 33325 → 41733 → 45773）。
+    // 记 IP:port 必然过时，而 mDNS 实例名由 adb 自己解析当前端口 —— 永远有效。
+    //
+    // ⚠ 关键：**不要先查 listMdnsServices**。
+    //   设备离线时 adb 的 mdns 列表是空的（实测），照着列表找就永远找不到。
+    //   而是**直接拿实例名去 connect** —— adb 会自己去解析 mDNS。
+    const instance = await findMdnsInstanceFor(serial);
+    if (instance) {
+      const instanceSerial = `${instance}._adb-tls-connect._tcp`;
+      if (allowConnect) {
+        await adb.connectWifiByMdnsName(instanceSerial).catch(() => {});
+        // adb 的 transport 可能在设备换端口后变成「僵尸」：
+        // connect 回「already connected」但实际不通 → 探活，不通就强制重连
+        const alive = await adb
+          .runShellCommand(instanceSerial, 'echo ok')
+          .then((r) => r?.ok && /ok/.test(r.stdout || ''))
+          .catch(() => false);
+        if (!alive) {
+          await adb.disconnectWifi(instanceSerial).catch(() => {});
+          await adb.connectWifiByMdnsName(instanceSerial).catch(() => {});
+        }
+      }
+      return instanceSerial;
+    }
+
+    // ② adb 当前已连接的：精确匹配 / 按 IP 匹配
     try {
       const live = await adb.listLiveDevices();
       const devices = live?.devices || [];
       const exact = devices.find((d) => d.serial === s);
       if (exact) return exact.serial;
-      const wantIp = ipOf(s);
       if (wantIp) {
         const byIp = devices.find((d) => ipOf(d.serial) === wantIp);
         if (byIp) return byIp.serial;
       }
     } catch {}
 
-    // ② mDNS 实例名 —— **不含端口的稳定端点**，端口变了也认得出同一台设备
+    // ③ 兜底：从 mDNS 广播列表里找（设备刚上线、列表已有但 store 还没记录）
     try {
       const mdns = await adb.listMdnsServices();
-      const services = mdns?.services || [];
-      const wantIp = ipOf(s);
-      const svc = services.find(
-        (x) =>
-          x.isConnectable &&
-          (wantIp
-            ? x.ip === wantIp
-            : x.instance && (s === x.instance || s.startsWith(`${x.instance}.`)))
+      const svc = (mdns?.services || []).find(
+        (x) => x.isConnectable && (wantIp ? x.ip === wantIp : false)
       );
       if (svc?.instance) {
-        // adb 认这个形式（列表里就是它），且不受端口变化影响
         const instanceSerial = `${svc.instance}._adb-tls-connect._tcp`;
-        if (allowConnect) {
-          try {
-            await adb.connectWifi(svc.ip, svc.port);
-          } catch {}
-        }
+        if (allowConnect) await adb.connectWifiByMdnsName(instanceSerial).catch(() => {});
         return instanceSerial;
       }
     } catch {}
   } catch {}
   return s;
+}
+
+/**
+ * 找一台设备对应的 mDNS 实例名。
+ * 优先从 store（已登记设备）里拿 —— 那是唯一可靠的来源。
+ */
+function findMdnsInstanceFor(serial) {
+  try {
+    const store = readStore();
+    const s = String(serial || '');
+    const ip = s.match(/^(\d{1,3}(?:\.\d{1,3}){3})/)?.[1] || '';
+    const bySerial = (store.savedDevices || []).find((d) => d.serial === s);
+    if (bySerial?.mdnsInstance) return bySerial.mdnsInstance;
+    if (ip) {
+      const byIp = (store.savedDevices || []).find((d) => d.ip === ip && d.mdnsInstance);
+      if (byIp) return byIp.mdnsInstance;
+    }
+    // serial 本身可能就是 mDNS 实例名或其变体
+    const m = s.match(/^(adb-[A-Za-z0-9_.-]+?)(?:\._adb-tls-connect\._tcp)?$/);
+    if (m && m[1] !== s) return m[1];
+  } catch {}
+  return '';
 }
 
 app.get('/api/devices', async (_req, res) => {
@@ -1664,6 +1703,14 @@ app.delete('/api/devices/saved/:id', async (req, res) => {
   if (serial && !serial.startsWith('DEMO-')) {
     await adb.disconnectWifi(serial).catch(() => {});
   }
+  // 恢复手机被平台改过的系统设置（屏幕永不熄灭 / Doze 关闭）——
+  // 别把用户的手机留在「永不熄屏」状态
+  if (target && target.mode === 'wifi') {
+    const cfg = findReusableDeviceSettings(store, serial);
+    if (cfg?.keepAlive) {
+      await adb.setKeepAlive(serial, false).catch(() => {});
+    }
+  }
   res.json({ ok: true });
 });
 
@@ -1858,14 +1905,60 @@ setInterval(async () => {
       scrcpyStream.ensureJpegTranscoder(d.serial);
     }
 
-    // 掉线设备自动重连：这类机器的无线调试会自己断（息屏后被系统关闭 / 端口重置），
-    // 重连能救回一部分 —— 端口没变时直接连，变了就靠 mDNS 重新发现。
+    // 为「已登记」的无线设备**反复**下发保活设置。
+    //
+    // 为什么不能只在「第一次」开：设备掉线重连后（vivo 息屏就会掉），
+    // 系统侧的设置可能已被重置，而平台这边 keepAlive 标记还是 true ——
+    // 于是平台以为「保活开着」，实际没有，设备继续掉。
+    // 所以每轮都重新下发一遍（幂等，4 条 adb 命令，代价很小）。
+    //
+    // 只对**用户主动登记过的**设备做（savedDevices），不碰没登记的机器。
+    const keepAliveDevices = new Map();
     for (const dev of store.savedDevices || []) {
       if (dev.mode !== 'wifi' || !dev.ip) continue;
-      const cfg = findReusableDeviceSettings(store, dev.serial);
-      if (!cfg?.keepAlive) continue;
       const online = (live.devices || []).some(
         (d) => d.serial === dev.serial && d.state === 'device'
+      );
+      if (!online) continue;
+      keepAliveDevices.set(dev.serial, dev);
+    }
+    for (const [serial, dev] of keepAliveDevices) {
+      const r = await adb.setKeepAlive(serial, true).catch(() => null);
+      if (!r?.ok) continue;
+
+      // 唤醒保活：vivo 会钳制 screen_off_timeout（设了也只到 30 分钟），
+      // 而熄屏一段时间后系统会回收无线调试 → 端口重置 → 设备消失 → 黑屏。
+      // 定期发 KEYCODE_WAKEUP 重置系统的 inactivity 计时器，屏幕就不会休眠。
+      const awake = await adb.keepScreenAwake(serial).catch(() => null);
+      if (awake?.wasAsleep) {
+        console.log(`[AutoQA] 设备 ${dev.name || serial} 屏幕已熄灭，已自动唤醒以保住无线调试连接`);
+      }
+
+      // 设置按**物理设备唯一编号**存 —— serial 会变（端口重置），
+      // 按 serial 存会散成一堆失效的键
+      const key = deviceIdentityKey(dev);
+      const st = readStore();
+      const cur = findReusableDeviceSettings(st, serial) || {};
+      if (!st.deviceSettings) st.deviceSettings = {};
+      st.deviceSettings[key] = { ...cur, keepAlive: true };
+      writeStore(st);
+      console.log(`[AutoQA] 已为设备 ${dev.name || serial} 保持防休眠保活：${r.message}`);
+    }
+
+    // 掉线设备自动重连：这类机器的无线调试会自己断（vivo 等机型息屏后
+    // 系统会关掉无线调试 / 重启它并换端口），重连能救回来。
+    //
+    // ⚠ 不再要求 keepAlive —— 之前只有开了保活的设备才重连，
+    //   于是「没开保活 + 掉线」的设备就永远离线了。
+    //   ��重连只是 adb connect，成本很低，对所有登记过的无线设备都做。
+    for (const dev of store.savedDevices || []) {
+      if (dev.mode !== 'wifi' || !dev.ip) continue;
+      const online = (live.devices || []).some(
+        (d) =>
+          d.state === 'device' &&
+          (d.serial === dev.serial ||
+            (dev.ip && String(d.serial).startsWith(`${dev.ip}:`)) ||
+            (dev.mdnsInstance && String(d.serial).startsWith(`${dev.mdnsInstance}.`)))
       );
       if (online) continue;
       const reconnect = await adb.reconnectDevice({
@@ -1875,14 +1968,27 @@ setInterval(async () => {
       });
       if (reconnect.ok) {
         console.log(`[AutoQA] 设备 ${dev.name || dev.serial} 已自动重连: ${reconnect.endpoint} (${reconnect.via})`);
-        // 端口变了就更新记录，避免下次还用旧端口
-        if (reconnect.ip && reconnect.port && reconnect.port !== dev.port) {
+        // 端口变了就更新记录 —— 关键是 **serial 也要改**。
+        // serial 里就带着端口（`192.168.3.78:41733`），前端拿它拼取流 URL；
+        // 只改 port 不改 serial 的话，前端会一直用旧端口请求 → 黑屏。
+        if (reconnect.ip && reconnect.port) {
           const s2 = readStore();
-          const target = (s2.savedDevices || []).find((item) => item.serial === dev.serial);
+          const target = (s2.savedDevices || []).find(
+            (item) => item.id === dev.id || item.serial === dev.serial
+          );
           if (target) {
             target.port = reconnect.port;
             target.ip = reconnect.ip;
+            const newSerial = `${reconnect.ip}:${reconnect.port}`;
+            if (target.serial !== newSerial) target.serial = newSerial;
             if (reconnect.mdnsInstance) target.mdnsInstance = reconnect.mdnsInstance;
+            // 设备设置是按**物理设备唯一编号**存的（端口变了编号不变），
+            // 所以这里不用搬 settings —— 顺便把旧的失效 serial 键清掉，避免堆积
+            if (s2.deviceSettings) {
+              for (const k of Object.keys(s2.deviceSettings)) {
+                if (k === dev.serial && k !== target.deviceKey) delete s2.deviceSettings[k];
+              }
+            }
             writeStore(s2);
           }
         }
