@@ -22,6 +22,7 @@ const iosRegister = require('./iosRegister');
 const iosModel = require('./iosModel');
 const iosAutoReconnect = require('./iosAutoReconnect');
 const { deviceIdentityKey } = require('./deviceIdentity');
+const { scalePngToJpeg } = require('./pngScaler');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
 const { runNativeLiveTest, normalizeChatEndpoint, postJsonIpv4 } = require('./visionRunner');
 const scrcpyStream = require('./scrcpyStream');
@@ -382,6 +383,65 @@ function resolveCanonicalSerial(serial) {
       (d) => d.mdnsInstance && (s === d.mdnsInstance || s.startsWith(`${d.mdnsInstance}.`))
     );
     if (byInstance) return byInstance.serial;
+  } catch {}
+  return s;
+}
+
+/**
+ * 解析设备**当前真实**的 adb 端点。
+ *
+ * 为什么要实时查：Android 无线调试的端口会变（vivo 息屏后重连就换端口，
+ * 实测 33325 → 41733）。store 里存的 serial 可能已经失效，
+ * 直接用它去推 scrcpy-server 会报「device not found」——
+ * 于是降级链路也跟着挂掉，画面就一直黑着。
+ *
+ * 优先级：
+ *   1. adb 当前已连接的设备（按 serial 精确 / 按 IP 匹配）
+ *   2. mDNS 广播里可连接的实例（连上它）
+ *   3. 兜底返回原 serial
+ */
+async function resolveLiveSerial(serial, { allowConnect = true } = {}) {
+  const s = String(serial || '');
+  if (!s) return s;
+  try {
+    const ipOf = (x) => String(x || '').match(/^(\d{1,3}(?:\.\d{1,3}){3})/)?.[1] || '';
+
+    // ① adb 当前已连接的：精确匹配 / 按 IP 匹配
+    try {
+      const live = await adb.listLiveDevices();
+      const devices = live?.devices || [];
+      const exact = devices.find((d) => d.serial === s);
+      if (exact) return exact.serial;
+      const wantIp = ipOf(s);
+      if (wantIp) {
+        const byIp = devices.find((d) => ipOf(d.serial) === wantIp);
+        if (byIp) return byIp.serial;
+      }
+    } catch {}
+
+    // ② mDNS 实例名 —— **不含端口的稳定端点**，端口变了也认得出同一台设备
+    try {
+      const mdns = await adb.listMdnsServices();
+      const services = mdns?.services || [];
+      const wantIp = ipOf(s);
+      const svc = services.find(
+        (x) =>
+          x.isConnectable &&
+          (wantIp
+            ? x.ip === wantIp
+            : x.instance && (s === x.instance || s.startsWith(`${x.instance}.`)))
+      );
+      if (svc?.instance) {
+        // adb 认这个形式（列表里就是它），且不受端口变化影响
+        const instanceSerial = `${svc.instance}._adb-tls-connect._tcp`;
+        if (allowConnect) {
+          try {
+            await adb.connectWifi(svc.ip, svc.port);
+          } catch {}
+        }
+        return instanceSerial;
+      }
+    } catch {}
   } catch {}
   return s;
 }
@@ -2082,21 +2142,71 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
     return ff;
   };
 
-  // Fallback pipeline: legacy adb screenrecord (only used if scrcpy-server is unavailable or fails)
-  const startLegacyScreenrecord = () => {
+  // 最后一级兜底：adb exec-out screencap 轮询 → 缩放成 JPEG。
+  // 这条路不依赖 scrcpy-server 也不依赖 screenrecord，只要 adb 通就有画面 ——
+  // 慢（Wi-Fi 下约 1.4s/帧），但总比黑屏强。
+  const startScreenshotPoll = async () => {
     if (closed) return;
     stopProcs();
+    // 端点可能已经过期（无线调试端口会变）→ 每次重新解析一次
+    const liveSerial = await resolveLiveSerial(serial);
+    let failures = 0;
+    const poll = async () => {
+      if (closed || res.writableEnded) return;
+      try {
+        const snap = await adb.captureScreenshot(liveSerial);
+        if (snap?.ok && snap.buffer && !closed && !res.writableEnded) {
+          failures = 0;
+          const jpeg = await scalePngToJpeg(snap.buffer, streamWidth);
+          if (jpeg && !closed && !res.writableEnded) {
+            lastJpegCache.set(serial, { buffer: jpeg, ts: Date.now() });
+            res.write(
+              `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.length}\r\n\r\n`
+            );
+            res.write(jpeg);
+            res.write('\r\n');
+          }
+        } else {
+          failures += 1;
+          if (failures === 3) {
+            // 连续拿不到画面 = 设备真的掉线了（adb 里已经没有它），
+            // 此时任何取画方式都不可能有画面 —— 说清楚，别让人对黑屏发呆
+            console.error(
+              `[stream] ${serial} 三级降级全部失败（scrcpy→screenrecord→截图轮询），` +
+                `设备大概率已掉线（adb 中已无此设备）：${snap?.error || '取图失败'}`
+            );
+          }
+        }
+      } catch {
+        failures += 1;
+      }
+      if (!closed) restartTimer = setTimeout(poll, 300);
+    };
+    poll();
+  };
+
+  // Fallback pipeline: legacy adb screenrecord (used if scrcpy-server is unavailable or fails)
+  const startLegacyScreenrecord = async () => {
+    if (closed) return;
+    stopProcs();
+    // 端点可能已过期 → 重新解析后再拉流
+    const liveSerial = forceSerial || (await resolveLiveSerial(serial));
+    if (closed) return;
     try {
       adbProc = spawn(adb.ADB_BIN, [
         '-s',
-        serial,
+        liveSerial,
         'exec-out',
         `screenrecord --output-format=h264 --size ${encW}x${encH} --bit-rate ${bitrate} --time-limit 180 -`,
       ]);
       ffProc = spawnMjpegFfmpeg();
       adbProc.stdout.on('error', () => {});
       adbProc.stdout.pipe(ffProc.stdin);
-      adbProc.on('error', () => cleanup());
+      adbProc.on('error', () => {
+        // screenrecord 也起不来 → 最后退到 screencap 轮询（慢但有画面）
+        console.error(`[stream] ${serial} screenrecord 失败，降级到截图轮询`);
+        startScreenshotPoll();
+      });
       ffProc.on('close', () => {
         stopProcs();
         if (!closed) {
@@ -2104,18 +2214,46 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
         }
       });
     } catch {
-      cleanup();
+      startScreenshotPoll();
     }
   };
 
   // Primary ultra-low-latency pipeline: 复用「每设备常驻」的 H.264 -> JPEG 转码器。
   // 好处：多个预览窗口不再各起一个 ffmpeg；/screenshot?fast=1 也能立刻拿到同一份缓存帧。
-  const startScrcpyMjpeg = () => {
+  //
+  // ⚠ 必须处理**异步**失败：scrcpy-server 起不来时（最典型是
+  // 「scrcpy-server 启动失败: Aborted」）错误是从会话里异步抛出来的，
+  // 不接住的话这条流就一直开着却一帧没有 → 黑屏。
+  const startScrcpyMjpeg = async (forceSerial) => {
     if (closed) return;
     stopProcs();
+    let fellBack = false;
+    const fallbackOnce = async (reason) => {
+      if (fellBack || closed) return;
+      fellBack = true;
+      console.error(`[stream] ${serial} scrcpy 取流失败：${reason}`);
+      // 端口变了的话，用**实时端点**重建一次 scrcpy —— 很多时候这就是根因
+      // （设备无线调试端口重置，旧的 serial 失效了）
+      try {
+        scrcpyStream.stopJpegTranscoder(liveSerial);
+        scrcpyStream.stopJpegTranscoder(serial);
+      } catch {}
+      const retrySerial = await resolveLiveSerial(serial);
+      if (closed || retrySerial === liveSerial) {
+        // 端点没变 → 重建也白搭，直接降级
+        startLegacyScreenrecord();
+        return;
+      }
+      console.error(`[stream] 改用新端点 ${retrySerial} 重试 scrcpy`);
+      fellBack = false;
+      await startScrcpyMjpeg(retrySerial);
+    };
     try {
+      // 端点可能已过期（无线调试端口会变）→ 用实时的
+      const liveSerial = await resolveLiveSerial(serial);
+      if (closed) return;
       unsubscribeScrcpy = scrcpyStream.subscribeJpegFrames(
-        resolveCanonicalSerial(serial),
+        liveSerial,
         (frame) => {
           if (closed || res.writableEnded) return;
           lastJpegCache.set(serial, { buffer: Buffer.from(frame), ts: Date.now() });
@@ -2130,15 +2268,30 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
             cleanup();
           }
         },
-        { maxSize: scrcpyMaxSize, maxFps: streamFps, bitrate }
+        {
+          maxSize: scrcpyMaxSize,
+          maxFps: streamFps,
+          bitrate,
+          onError: fallbackOnce,
+        }
       );
-    } catch {
-      startLegacyScreenrecord();
+    } catch (err) {
+      fallbackOnce(err?.message || String(err));
     }
   };
 
   if (isScrcpyAvailable()) {
-    startScrcpyMjpeg();
+    // 调试开关：强制走某一级降级（用来验证兜底链路是否真的能出画面）
+    const force = String(process.env.AUTOQA_FORCE_STREAM || '').trim();
+    if (force === 'screenrecord') {
+      console.error(`[stream] ${serial} 强制走 screenrecord 兜底（AUTOQA_FORCE_STREAM）`);
+      startLegacyScreenrecord();
+    } else if (force === 'screencap') {
+      console.error(`[stream] ${serial} 强制走 screencap 兜底（AUTOQA_FORCE_STREAM）`);
+      startScreenshotPoll();
+    } else {
+      startScrcpyMjpeg();
+    }
   } else {
     startLegacyScreenrecord();
   }

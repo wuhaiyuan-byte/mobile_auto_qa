@@ -292,7 +292,11 @@ function ensureJpegTranscoderUnsafe(serial, options = {}) {
   // 每台设备只保留一个转码器。
   // 之前按 key 匹配，参数不同（预热 960:30:2000000 vs MJPEG 960:24:3000000）
   // 就会销毁重建，导致预热白做、每次连接都要重新等首帧。
-  if (existing && !existing.closed) {
+  //
+  // ⚠ 但如果这个转码器**已经失败过**（比如设备的无线调试端口变了，
+  //   推送 scrcpy-server 报 device not found），必须丢掉重建 ——
+  //   否则会一直复用那个废掉的实例，导致每次都走降级链路（慢 20 倍）。
+  if (existing && !existing.closed && !existing.lastError) {
     existing.touch();
     return existing;
   }
@@ -326,6 +330,8 @@ function ensureJpegTranscoderUnsafe(serial, options = {}) {
     closed: false,
     lastJpeg: null,
     lastJpegTs: 0,
+    lastError: null,
+    errorListeners: new Set(),
     frameCount: 0,
     listeners: new Set(),
     unsub: null,
@@ -383,7 +389,18 @@ function ensureJpegTranscoderUnsafe(serial, options = {}) {
       if (entry.closed || ff.stdin.destroyed) return;
       try { ff.stdin.write(chunk); } catch {}
     },
-    onError: () => {},
+    // ⚠ 这里原来写的是空函数 —— scrcpy-server 启动失败（最典型的是
+    // 「scrcpy-server 启动失败: Aborted」）时错误被**丢弃**，
+    // 订阅方（MJPEG 流）永远等不到帧也不知情 → 画面一直黑着。
+    // 必须把错误抛出去，调用方才能降级到别的取画方式。
+    onError: (message) => {
+      if (entry.closed) return;
+      entry.lastError = message || 'scrcpy 启动失败';
+      try { entry.close(); } catch {}
+      for (const cb of entry.errorListeners) {
+        try { cb(entry.lastError); } catch {}
+      }
+    },
     onClose: () => {},
   });
 
@@ -421,12 +438,22 @@ function subscribeJpegFrames(serial, listener, options = {}) {
   const entry = ensureJpegTranscoder(serial, options);
   if (!entry) return () => {};
   entry.listeners.add(listener);
+  // scrcpy 会话失败时要通知调用方（否则调用方只能一直等帧 → 黑屏）
+  const onError = typeof options.onError === 'function' ? options.onError : null;
+  if (onError) {
+    entry.errorListeners.add(onError);
+    if (entry.lastError) {
+      // 订阅前就已经失败过了 —— 立刻告知
+      try { onError(entry.lastError); } catch {}
+    }
+  }
   if (entry.lastJpeg) {
     try { listener(entry.lastJpeg, entry.lastJpegTs); } catch {}
   }
   entry.touch();
   return () => {
     entry.listeners.delete(listener);
+    if (onError) entry.errorListeners.delete(onError);
     entry.touch();
   };
 }

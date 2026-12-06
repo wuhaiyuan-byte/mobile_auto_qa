@@ -132,6 +132,17 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
     return () => clearInterval(timer);
   }, []);
 
+  // 定时刷新设备列表 —— **必须**。
+  // Android 无线调试的端口会变（设备息屏后重连就换，实测 33325 → 41733），
+  // 前端拿到的 serial 若是旧的，推 scrcpy-server 就会报「device not found」→ 画面黑着。
+  // /api/devices 实测只要 0.1 秒，10 秒一次完全无压力。
+  useEffect(() => {
+    const timer = setInterval(() => {
+      onRefresh().catch(() => {});
+    }, 10000);
+    return () => clearInterval(timer);
+  }, [onRefresh]);
+
   const loadWirelessConnections = async () => {
     try {
       const res = await api.iosWirelessConnections();
@@ -943,6 +954,14 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                       draggable={false}
                       onMouseDown={handlePointerDown}
                       onMouseUp={handlePointerUp}
+                      onError={async () => {
+                        // 取流失败 —— 最常见的是设备掉线（无线调试端口变了/设备断了）。
+                        // 直接说清楚 + 刷新设备列表（拿到新端口）+ 提示一键重连，
+                        // 而不是让用户对着黑屏猜。
+                        setLastTapInfo('取流失败：设备可能已掉线，正在刷新设备列表…');
+                        await onRefresh().catch(() => {});
+                        setScreenNonce(Date.now());
+                      }}
                       className="w-full h-full object-contain block cursor-crosshair select-none"
                     />
                   )}
