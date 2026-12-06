@@ -494,6 +494,44 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ config, onSave }) => {
           </label>
 
           <div>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-[11px] font-medium text-zinc-600">
+                送进模型的截图缩放（提速）
+              </label>
+              <span className="text-[11px] font-mono text-zinc-900">
+                {draft.options.screenshotShrinkFactor || 1}×
+              </span>
+            </div>
+            <input
+              type="range"
+              min={1}
+              max={3}
+              step={1}
+              value={draft.options.screenshotShrinkFactor || 1}
+              onChange={(e) =>
+                setDraft((p) => ({
+                  ...p,
+                  options: {
+                    ...p.options,
+                    screenshotShrinkFactor: Number(e.target.value) || 1,
+                  },
+                }))
+              }
+              className="w-full accent-zinc-950"
+            />
+            <div className="text-[11px] text-zinc-500 mt-1 leading-relaxed">
+              视觉 token 数与图片面积成正比，缩一半宽高 → token 少 4 倍 → 模型快约
+              <strong className="text-zinc-700">2.3 倍</strong>（实测 1080px 1558ms → 540px
+              668ms）。
+              <br />
+              <strong className="text-amber-700">代价：</strong>
+              定位精度下降 —— 实测同一个 7 步计划，1× 时 7/7 全过，2× 时第 1 步就失败
+              （要定位「搜索框」这种小控件）。
+              建议只在「快速冒烟」时用 2×，精细验证保持 1×。
+            </div>
+          </div>
+
+          <div>
             <label className="block text-[11px] font-medium text-zinc-600 mb-1">
               HTTP / HTTPS 代理（可选，访问 Google AI Studio 时填写）
             </label>

@@ -98,6 +98,11 @@ export interface ModelConfig {
     debugAiProfile: boolean;
     httpsProxy: string;
     stepDelayMs: number;
+    /**
+     * 送进模型的截图缩放因子（1 = 不缩，2 = 宽高减半）。
+     * 视觉 token 数与图片面积成正比 —— 缩一半 → token 少 4 倍 → 模型快约 2.3 倍。
+     */
+    screenshotShrinkFactor?: number;
   };
 }
 

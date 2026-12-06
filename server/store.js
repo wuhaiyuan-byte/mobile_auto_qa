@@ -48,6 +48,9 @@ const DEFAULT_STORE = {
       debugAiProfile: true,
       httpsProxy: '',
       stepDelayMs: 800,
+      // 送进模型的截图缩放因子（1 = 不缩，2 = 宽高减半）。
+      // 实测视觉 token 与图片面积成正比：缩一半 → token 少 4 倍 → 模型快 ~2.3 倍。
+      screenshotShrinkFactor: 1,
     },
   },
   suites: [
