@@ -400,7 +400,30 @@ function resolveCanonicalSerial(serial) {
  *   2. mDNS 广播里可连接的实例（连上它）
  *   3. 兜底返回原 serial
  */
-async function resolveLiveSerial(serial, { allowConnect = true } = {}) {
+/**
+ * 解析设备当前真实端点的**短期缓存**。
+ *
+ * resolveLiveSerial 要跑好几次 adb 命令（mDNS 列表 + connect + 探活），
+ * 大概 1-3 秒。每次取流都跑一遍太慢。
+ * 但也不能缓存太久 —— 端口会变。
+ * 所以用短 TTL（默认 5 秒）：同一台设备短时间内多次取流只解析一次。
+ */
+const liveSerialCache = new Map();
+const LIVE_SERIAL_TTL = 5000;
+
+async function resolveLiveSerial(serial, { allowConnect = true, ttl = LIVE_SERIAL_TTL } = {}) {
+  const s = String(serial || '');
+  if (!s) return s;
+  const cached = liveSerialCache.get(s);
+  if (cached && Date.now() - cached.ts < ttl) {
+    if (cached.serial) return cached.serial;
+  }
+  const resolved = await resolveLiveSerialUncached(s, { allowConnect });
+  if (resolved) liveSerialCache.set(s, { serial: resolved, ts: Date.now() });
+  return resolved;
+}
+
+async function resolveLiveSerialUncached(serial, { allowConnect = true } = {}) {
   const s = String(serial || '');
   if (!s) return s;
   try {
@@ -838,6 +861,58 @@ app.post('/api/devices/reconnect', async (req, res) => {
       .filter(Boolean)
   );
 
+  // 0. **mDNS 实例名直连** —— 抗端口变化，且设备离线时 mDNS 列表可能是空的
+  //    （实测：设备离线时 `adb mdns services` 返回空列表，
+  //      照着列表找永远找不到；直接拿实例名 connect 才能让 adb 自己去解析）
+  const instanceForReconnect =
+    mdnsInstance ||
+    (() => {
+      const st = readStore();
+      const saved = (st.savedDevices || []).find(
+        (d) => d.serial === serial || (ip && d.ip === ip)
+      );
+      return saved?.mdnsInstance || '';
+    })();
+  if (instanceForReconnect) {
+    const mdnsSerial = instanceForReconnect.includes('._adb-tls-connect._tcp')
+      ? instanceForReconnect
+      : `${instanceForReconnect}._adb-tls-connect._tcp`;
+    const r = await adb.connectWifiByMdnsName(mdnsSerial);
+    if (r.ok) {
+      // 探活：adb 的 transport 可能是「僵尸」（already connected 但实际不通）
+      const alive = await adb
+        .runShellCommand(mdnsSerial, 'echo ok')
+        .then((x) => x?.ok && /ok/.test(x.stdout || ''))
+        .catch(() => false);
+      if (alive) {
+        // 拿到当前真实端口写回记录
+        const store = readStore();
+        const targetSaved = (store.savedDevices || []).find(
+          (d) => d.serial === serial || (instanceForReconnect && d.mdnsInstance === instanceForReconnect)
+        );
+        let currentEndpoint = mdnsSerial;
+        try {
+          const md = await adb.listMdnsServices();
+          const svc = (md.services || []).find((s) => s.instance === instanceForReconnect);
+          if (svc?.endpoint) {
+            currentEndpoint = svc.endpoint;
+            if (targetSaved) {
+              targetSaved.ip = svc.ip;
+              targetSaved.port = svc.port;
+              targetSaved.serial = svc.endpoint;
+              writeStore(store);
+            }
+          }
+        } catch {}
+        return res.json({
+          ok: true,
+          serial: currentEndpoint,
+          message: `已重连 ${currentEndpoint}（按 mDNS 名自动找到最新端口，免二次配对）`,
+        });
+      }
+    }
+  }
+
   // 1. STRICT identity match only (never blindly grab an unrelated connectable[0]!)
   const matched =
     connectable.find((s) => mdnsInstance && s.instance === mdnsInstance) ||
@@ -1081,14 +1156,62 @@ function saveConfirmedDeviceToStore(device) {
     };
   }
 
+  // 登记设备 = 用户明确要这台机器 → **把它从删除黑名单里彻底移除**。
+  // 必须清掉**所有别名**：只清 serial / mdnsInstance 是不够的，
+  // 因为黑名单里可能存着 `xxx._adb-tls-connect._tcp` 或 deviceKey 这种形态
+  // （结果就是「设备明明在线，列表里却看不到」）。
   if (store.dismissedDevices) {
-    store.dismissedDevices = store.dismissedDevices.filter(
-      (k) => k !== device.serial && k !== device.mdnsInstance
-    );
+    const aliases = deviceAliasKeys(device, device.serial);
+    store.dismissedDevices = store.dismissedDevices.filter((k) => !aliases.has(k));
   }
 
   writeStore(store);
   return record;
+}
+
+/**
+ * 一台设备的**所有可能别名**。
+ *
+ * 为什么需要这个：
+ * 同一台 Android 设备在不同场景下会以多种形态出现 ——
+ *   - `192.168.3.78:45773`（IP:port，端口每次重开无线调试都会变）
+ *   - `adb-10AE9T0CLA000HH-WUipxv`（mDNS 实例名）
+ *   - `adb-10AE9T0CLA000HH-WUipxv._adb-tls-connect._tcp`（adb 里的完整 serial）
+ *   - `adb:10AE9T0CLA000HH`（物理设备唯一编号 deviceKey）
+ *
+ * `dismissedDevices`（用户删掉的设备黑名单）如果只按其中一种形态记录，
+ * 就会出现「删了又冒出来」或者「重新登记了还是被屏蔽」——
+ * 后者更坑：设备明明在线，平台列表里却看不到。
+ *
+ * 所以登记/删除时都用这个函数算出**全部别名**，一次性对齐。
+ */
+function deviceAliasKeys(device, serial) {
+  const keys = new Set();
+  const s = String(serial || device?.serial || '').trim();
+  if (s) keys.add(s);
+
+  const addMdns = (instance) => {
+    const inst = String(instance || '').trim();
+    if (!inst) return;
+    keys.add(inst);
+    keys.add(`${inst}._adb-tls-connect._tcp`);
+    // 反向：完整 serial → 实例名
+    const m = inst.match(/^(adb-[A-Za-z0-9_.-]+?)(?:\._adb-tls-connect\._tcp)?$/);
+    if (m && m[1] !== inst) {
+      keys.add(m[1]);
+      keys.add(`${m[1]}._adb-tls-connect._tcp`);
+    }
+  };
+
+  addMdns(device?.mdnsInstance);
+  // serial 本身可能就是 mDNS 形态
+  const m = s.match(/^(adb-[A-Za-z0-9_.-]+?)(?:\._adb-tls-connect\._tcp)?$/);
+  if (m) addMdns(m[1]);
+
+  const identity = deviceIdentityKey({ ...(device || {}), serial: s });
+  if (identity) keys.add(identity);
+
+  return keys;
 }
 
 /**
@@ -1683,19 +1806,14 @@ app.delete('/api/devices/saved/:id', async (req, res) => {
   const target = (store.savedDevices || []).find((d) => d.id === id);
   const serialFromEphemeral = id.startsWith('live-') ? id.slice(5) : '';
   const serial = target?.serial || serialFromEphemeral;
-  const mdnsInstance = target?.mdnsInstance || '';
 
   store.savedDevices = (store.savedDevices || []).filter((d) => d.id !== id);
   if (!store.dismissedDevices) store.dismissedDevices = [];
-  if (serial && !store.dismissedDevices.includes(serial)) store.dismissedDevices.push(serial);
-  if (mdnsInstance && !store.dismissedDevices.includes(mdnsInstance)) {
-    store.dismissedDevices.push(mdnsInstance);
-  }
-  // 也记下物理设备唯一编号 —— 否则它换个地址（Wi-Fi 端口变了 / 隧道重建了）
-  // 就会重新出现在列表里（用户看到的就是「删了又冒出来」）
-  const identity = deviceIdentityKey({ ...(target || {}), serial });
-  if (identity && !store.dismissedDevices.includes(identity)) {
-    store.dismissedDevices.push(identity);
+  // 记下**所有别名** —— 设备会以 IP:port / mDNS 实例名 / 完整 mDNS serial /
+  // 物理唯一编号等多种形态出现，只记一种的话它换个形态就又冒出来了。
+  const aliases = deviceAliasKeys(target || {}, serial);
+  for (const key of aliases) {
+    if (!store.dismissedDevices.includes(key)) store.dismissedDevices.push(key);
   }
   writeStore(store);
 
@@ -2178,6 +2296,24 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
   });
   res.flushHeaders();
 
+  /** 把一帧 JPEG 写进 multipart 响应（并缓存，供切页时秒开）。 */
+  const writeJpegFrame = (buf) => {
+    if (closed || res.writableEnded) return false;
+    const frame = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+    if (!frame || frame.length < 100) return false;
+    lastJpegCache.set(serial, { buffer: frame, ts: Date.now() });
+    if (res.writableNeedDrain) return true;
+    try {
+      res.write(`--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`);
+      res.write(frame);
+      res.write('\r\n');
+      return true;
+    } catch {
+      cleanup();
+      return false;
+    }
+  };
+
   // Instant <5ms cached frame on switch so MJPEG NEVER flashes black while FFmpeg decodes frame #1
   const cachedJpeg = lastJpegCache.get(serial);
   if (cachedJpeg && cachedJpeg.buffer && cachedJpeg.buffer.length > 0 && Date.now() - cachedJpeg.ts < 60000) {
@@ -2264,14 +2400,7 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
         if (snap?.ok && snap.buffer && !closed && !res.writableEnded) {
           failures = 0;
           const jpeg = await scalePngToJpeg(snap.buffer, streamWidth);
-          if (jpeg && !closed && !res.writableEnded) {
-            lastJpegCache.set(serial, { buffer: jpeg, ts: Date.now() });
-            res.write(
-              `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.length}\r\n\r\n`
-            );
-            res.write(jpeg);
-            res.write('\r\n');
-          }
+          if (jpeg) writeJpegFrame(jpeg);
         } else {
           failures += 1;
           if (failures === 3) {
@@ -2292,13 +2421,21 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
   };
 
   // Fallback pipeline: legacy adb screenrecord (used if scrcpy-server is unavailable or fails)
+  //
+  // ⚠ 两个曾经藏得很深的问题：
+  //   ① 这里引用了 `forceSerial` —— 但它是 startScrcpyMjpeg 的参数，
+  //      在这个作用域里**根本没定义** → ReferenceError → async 函数 rejected
+  //      → 调用方没有 await/catch → 变成 unhandled rejection
+  //      → 流一直开着却一帧不发（表现就是「没拿到帧」）。
+  //   ② ffmpeg 的 stdout **没有消费者**：JPEG 切出来了却没人写进 HTTP 响应。
+  //      （Node 流没有 data listener 会因背压暂停，ffmpeg 直接堵住。）
   const startLegacyScreenrecord = async () => {
     if (closed) return;
     stopProcs();
-    // 端点可能已过期 → 重新解析后再拉流
-    const liveSerial = forceSerial || (await resolveLiveSerial(serial));
-    if (closed) return;
     try {
+      // 端点可能已过期 → 重新解析后再拉流
+      const liveSerial = await resolveLiveSerial(serial);
+      if (closed) return;
       adbProc = spawn(adb.ADB_BIN, [
         '-s',
         liveSerial,
@@ -2308,6 +2445,28 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
       ffProc = spawnMjpegFfmpeg();
       adbProc.stdout.on('error', () => {});
       adbProc.stdout.pipe(ffProc.stdin);
+      // 消费 ffmpeg 输出：切出完整 JPEG（SOI ... EOI）并写进响应
+      let jpegBuf = Buffer.alloc(0);
+      const SOI = Buffer.from([0xff, 0xd8]);
+      const EOI = Buffer.from([0xff, 0xd9]);
+      ffProc.stdout.on('data', (chunk) => {
+        if (closed || res.writableEnded) return;
+        jpegBuf = jpegBuf.length === 0 ? chunk : Buffer.concat([jpegBuf, chunk]);
+        if (jpegBuf.length > 8 * 1024 * 1024) {
+          jpegBuf = Buffer.alloc(0);
+          return;
+        }
+        let start = jpegBuf.indexOf(SOI);
+        while (start !== -1) {
+          const end = jpegBuf.indexOf(EOI, start + 2);
+          if (end === -1) break;
+          const frame = Buffer.from(jpegBuf.subarray(start, end + 2));
+          jpegBuf = jpegBuf.subarray(end + 2);
+          writeJpegFrame(frame);
+          start = jpegBuf.indexOf(SOI);
+        }
+      });
+      ffProc.stdout.on('error', () => {});
       adbProc.on('error', () => {
         // screenrecord 也起不来 → 最后退到 screencap 轮询（慢但有画面）
         console.error(`[stream] ${serial} screenrecord 失败，降级到截图轮询`);
@@ -2319,7 +2478,8 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
           restartTimer = setTimeout(startLegacyScreenrecord, 400);
         }
       });
-    } catch {
+    } catch (err) {
+      console.error(`[stream] ${serial} screenrecord 启动异常，降级到截图轮询:`, err?.message || err);
       startScreenshotPoll();
     }
   };
@@ -2334,6 +2494,10 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
     if (closed) return;
     stopProcs();
     let fellBack = false;
+    // ⚠ 必须在 try 块**外面**声明 —— 否则 fallbackOnce 里引用它会撞上
+    //   JS 的暂时性死区（TDZ）：const 声明在 try 块内，块外引用直接 ReferenceError，
+    //   于是「降级」这一步自己先炸了，降级链整个断掉。
+    let liveSerial = forceSerial || serial;
     const fallbackOnce = async (reason) => {
       if (fellBack || closed) return;
       fellBack = true;
@@ -2356,7 +2520,7 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
     };
     try {
       // 端点可能已过期（无线调试端口会变）→ 用实时的
-      const liveSerial = await resolveLiveSerial(serial);
+      liveSerial = forceSerial || (await resolveLiveSerial(serial));
       if (closed) return;
       unsubscribeScrcpy = scrcpyStream.subscribeJpegFrames(
         liveSerial,

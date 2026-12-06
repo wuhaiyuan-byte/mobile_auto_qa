@@ -22,6 +22,11 @@ function resolveScrcpyBinary() {
 const SCRCPY_JAR_REMOTE = '/data/local/tmp/autoqa-scrcpy-server.jar';
 
 const pushedSerials = new Set();
+
+// 僵尸转码器判定阈值：会话建好后超过这么久没有任何新帧，就认为它死了。
+// 场景：scrcpy 进程被系统杀掉 / adb transport 断了 —— 这些都不会置 closed，
+// 于是坏实例被一直复用 → 不推送 jar、不产帧 → 画面停在第一帧。
+const ZOMBIE_MS = 15000;
 const activeScrcpySessions = new Map();
 
 // ==================== 画面变化时间线 ====================
@@ -109,7 +114,8 @@ function resetDeviceStreams(serial) {
   }
   const session = activeScrcpySessions.get(serial);
   if (session) {
-    try { session.cleanup(); } catch {}
+    // 主动收摊 → 不当作错误通知订阅方
+    try { session.cleanup(true); } catch {}
     activeScrcpySessions.delete(serial);
   }
   resetFrameTimeline(serial);
@@ -293,14 +299,33 @@ function ensureJpegTranscoderUnsafe(serial, options = {}) {
   // 之前按 key 匹配，参数不同（预热 960:30:2000000 vs MJPEG 960:24:3000000）
   // 就会销毁重建，导致预热白做、每次连接都要重新等首帧。
   //
-  // ⚠ 但如果这个转码器**已经失败过**（比如设备的无线调试端口变了，
-  //   推送 scrcpy-server 报 device not found），必须丢掉重建 ——
-  //   否则会一直复用那个废掉的实例，导致每次都走降级链路（慢 20 倍）。
-  if (existing && !existing.closed && !existing.lastError) {
+  // ⚠ 必须丢掉重建的情况有三种：
+  //   ① 已经失败过（比如设备的无线调试端口变了，推送 scrcpy-server 报
+  //      device not found）—— 否则会一直复用那个废掉的实例，
+  //      导致每次都走降级链路（慢 20 倍）。
+  //   ② 会话已经关闭。
+  //   ③ **僵尸实例**：会话早死了，但 closed / lastError 都没置位
+  //      （scrcpy 进程被系统杀掉、adb transport 断了都不会置位）。
+  //      这种情况下会一直复用它 → 不推送 jar、不产帧 → 画面只有第一帧然后就停。
+  //      判据：已经建好会话（frameCount>0 或 session 建立过），
+  //      但超过 ZOMBIE_MS 没有任何新帧。
+  const isZombie =
+    existing &&
+    !existing.closed &&
+    !existing.lastError &&
+    existing.sessionStarted &&
+    existing.lastJpegTs > 0 &&
+    Date.now() - existing.lastJpegTs > ZOMBIE_MS;
+  if (existing && !existing.closed && !existing.lastError && !isZombie) {
     existing.touch();
     return existing;
   }
   if (existing) {
+    if (isZombie) {
+      console.error(
+        `[scrcpy] ${serial} 转码器已僵死（${Math.round((Date.now() - existing.lastJpegTs) / 1000)}s 无新帧），重建会话`
+      );
+    }
     try { existing.close(); } catch {}
     jpegTranscoders.delete(serial);
   }
@@ -333,6 +358,8 @@ function ensureJpegTranscoderUnsafe(serial, options = {}) {
     lastError: null,
     errorListeners: new Set(),
     frameCount: 0,
+    // 会话是否已经启动过 —— 用于识别「僵尸」实例
+    sessionStarted: false,
     listeners: new Set(),
     unsub: null,
     idleTimer: null,
@@ -387,6 +414,7 @@ function ensureJpegTranscoderUnsafe(serial, options = {}) {
   entry.unsub = subscribeScrcpyH264(serial, { maxSize, maxFps, bitrate }, {
     onData: (chunk) => {
       if (entry.closed || ff.stdin.destroyed) return;
+      entry.sessionStarted = true;
       try { ff.stdin.write(chunk); } catch {}
     },
     // ⚠ 这里原来写的是空函数 —— scrcpy-server 启动失败（最典型的是
@@ -401,7 +429,18 @@ function ensureJpegTranscoderUnsafe(serial, options = {}) {
         try { cb(entry.lastError); } catch {}
       }
     },
-    onClose: () => {},
+    // ⚠ onClose 也不能是空实现。
+    //   scrcpy 进程被系统杀掉 / adb transport 断掉时，会话会「安静地」结束 ——
+    //   既没有 error 也没有帧。不置位的话这个坏实例会被一直复用
+    //   → 不推送 jar、不产帧 → 画面停在第一帧（看起来就是「又黑屏了」）。
+    onClose: () => {
+      if (entry.closed) return;
+      entry.lastError = entry.lastError || 'scrcpy 会话已断开';
+      try { entry.close(); } catch {}
+      for (const cb of entry.errorListeners) {
+        try { cb(entry.lastError); } catch {}
+      }
+    },
   });
 
   jpegTranscoders.set(serial, entry);
@@ -505,7 +544,7 @@ function subscribeScrcpyH264(serial, options = {}, callbacks = {}) {
     sess.subscribers.delete(sub);
     if (sess.subscribers.size === 0 && !sess.closed) {
       sess.idleTimer = setTimeout(() => {
-        if (sess.subscribers.size === 0) sess.cleanup();
+        if (sess.subscribers.size === 0) sess.cleanup(true);
       }, 15000);
     }
   };
@@ -544,7 +583,8 @@ function subscribeScrcpyH264(serial, options = {}, callbacks = {}) {
   }
 
   if (existing) {
-    try { existing.cleanup(); } catch {}
+    // 主动重建 → 静默关闭旧会话
+    try { existing.cleanup(true); } catch {}
     activeScrcpySessions.delete(serial);
   }
 
@@ -562,9 +602,13 @@ function subscribeScrcpyH264(serial, options = {}, callbacks = {}) {
     pps: null,
     lastIdr: null,
     idleTimer: null,
-    cleanup: () => {
+    // 主动关闭标记：是我们自己收摊（重建/退订/超时），
+    // 而不是「会话意外断掉」。主动关闭不应该报给订阅方当错误。
+    intentional: false,
+    cleanup: (intentional = false) => {
       if (session.closed) return;
       session.closed = true;
+      session.intentional = intentional || session.intentional;
       if (session.idleTimer) {
         clearTimeout(session.idleTimer);
         session.idleTimer = null;
@@ -591,7 +635,10 @@ function subscribeScrcpyH264(serial, options = {}, callbacks = {}) {
           s.kickTimer = null;
         }
         s.closed = true;
-        try { s.onClose(); } catch {}
+        // 主动关闭 → 静默通知（不算错误）；意外断开 → 通知 onClose 让上层降级
+        if (!session.intentional) {
+          try { s.onClose(); } catch {}
+        }
       }
       session.subscribers.clear();
     },
