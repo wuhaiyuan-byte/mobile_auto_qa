@@ -4054,12 +4054,17 @@ app.post('/api/runs/start', (req, res) => {
 });
 
 app.get('/api/runs/active', (_req, res) => {
+  // 返回**所有**活动任务 —— 之前只返回第一个，
+  // 于是同时跑第二个任务时，第一个就从界面上「消失」了。
+  // 平台本来就支持多任务并发（activeRuns 是 Map）。
+  const runs = [];
   for (const run of activeRuns.values()) {
     if (run.status === 'running' || run.status === 'paused') {
-      return res.json({ active: run });
+      runs.push(run);
     }
   }
-  return res.json({ active: null });
+  runs.sort((a, b) => String(b.startedAt || '').localeCompare(String(a.startedAt || '')));
+  res.json({ active: runs[0] || null, runs });
 });
 
 app.post('/api/runs/:id/pause', (req, res) => {

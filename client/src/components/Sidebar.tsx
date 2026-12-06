@@ -19,10 +19,14 @@ interface SidebarProps {
   systemStatus: SystemStatus | null;
   activeDevice: DeviceItem | null;
   reportsCount: number;
-  currentRun: TestReport | null;
-  onPauseRun: () => void;
-  onResumeRun: () => void;
-  onStopRun: () => void;
+  /** 所有活动任务（可能多个同时在跑） */
+  runs: TestReport[];
+  /** 当前被监视的任务 */
+  selectedRun: TestReport | null;
+  onSelectRun: (runId: string) => void;
+  onPauseRun: (runId?: string) => void;
+  onResumeRun: (runId?: string) => void;
+  onStopRun: (runId?: string) => void;
 }
 
 const NAV_ITEMS: { key: NavKey; label: string; sub: string; icon: React.ElementType }[] = [
@@ -39,12 +43,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
   systemStatus,
   activeDevice,
   reportsCount,
-  currentRun,
+  runs,
+  selectedRun,
+  onSelectRun,
   onPauseRun,
   onResumeRun,
   onStopRun,
 }) => {
-  const isRunActive = currentRun && (currentRun.status === 'running' || currentRun.status === 'paused');
+  const isRunActive = runs.length > 0;
   return (
     <aside className="w-64 shrink-0 bg-white border-r border-zinc-200 flex flex-col justify-between h-screen sticky top-0 select-none">
       <div>
@@ -112,6 +118,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     {reportsCount}
                   </span>
                 )}
+                {item.key === 'studio' && runs.length > 0 && (
+                  <span
+                    className={`text-[10px] font-mono px-1.5 py-0.5 rounded flex items-center gap-1 ${
+                      active ? 'bg-zinc-800 text-zinc-200' : 'bg-zinc-900 text-white'
+                    }`}
+                    title="正在运行的任务数"
+                  >
+                    <span className="w-1 h-1 rounded-full bg-emerald-400 animate-pulse" />
+                    {runs.length}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -127,43 +144,73 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className="flex items-center justify-between gap-2 cursor-pointer"
             >
               <div className="flex items-center gap-1.5 min-w-0">
-                {currentRun.status === 'running' ? (
-                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-                ) : (
-                  <Pause className="w-3 h-3 shrink-0 text-zinc-400" />
-                )}
-                <span className="text-[11px] font-medium truncate">{currentRun.suiteName}</span>
+                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                <span className="text-[11px] font-medium">
+                  {runs.length > 1 ? `${runs.length} 个任务在跑` : '任务执行中'}
+                </span>
               </div>
               <span className="text-[9px] font-mono uppercase px-1 py-0.5 rounded bg-zinc-800 text-zinc-300">
-                {currentRun.status === 'running' ? 'RUN' : 'PAUSED'}
+                RUN
               </span>
             </div>
-            <div className="flex items-center gap-1.5">
-              {currentRun.status === 'running' ? (
-                <button
-                  onClick={onPauseRun}
-                  className="flex-1 inline-flex items-center justify-center gap-1 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] font-medium"
+            {/* 每个任务一行 —— 多个任务并发时都能看到、都能单独控制 */}
+            {runs.map((r) => {
+              const isSel = r.id === selectedRun?.id;
+              return (
+                <div
+                  key={r.id}
+                  className={`rounded p-2 space-y-1.5 ${
+                    isSel ? 'bg-zinc-800' : 'bg-zinc-900/60'
+                  }`}
                 >
-                  <Pause className="w-2.5 h-2.5" />
-                  暂停
-                </button>
-              ) : (
-                <button
-                  onClick={onResumeRun}
-                  className="flex-1 inline-flex items-center justify-center gap-1 py-1 rounded bg-white text-zinc-950 hover:bg-zinc-200 text-[10px] font-medium"
-                >
-                  <Play className="w-2.5 h-2.5" />
-                  继续
-                </button>
-              )}
-              <button
-                onClick={onStopRun}
-                className="flex-1 inline-flex items-center justify-center gap-1 py-1 rounded border border-zinc-700 hover:bg-zinc-800 text-[10px] font-medium text-zinc-200"
-              >
-                <Square className="w-2.5 h-2.5" />
-                终止
-              </button>
-            </div>
+                  <div
+                    onClick={() => {
+                      onSelectRun(r.id);
+                      onSelectNav('studio');
+                    }}
+                    className="flex items-center justify-between gap-2 cursor-pointer"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {r.status === 'running' ? (
+                        <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+                      ) : (
+                        <Pause className="w-2.5 h-2.5 shrink-0 text-zinc-400" />
+                      )}
+                      <span className="text-[10px] font-medium truncate">{r.suiteName}</span>
+                    </div>
+                    <span className="text-[9px] font-mono text-zinc-400 shrink-0 truncate max-w-[90px]">
+                      {r.deviceName}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {r.status === 'running' ? (
+                      <button
+                        onClick={() => onPauseRun(r.id)}
+                        className="flex-1 inline-flex items-center justify-center gap-1 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] font-medium"
+                      >
+                        <Pause className="w-2.5 h-2.5" />
+                        暂停
+                      </button>
+                    ) : (
+                      <button
+                        onClick={() => onResumeRun(r.id)}
+                        className="flex-1 inline-flex items-center justify-center gap-1 py-1 rounded bg-white text-zinc-950 hover:bg-zinc-200 text-[10px] font-medium"
+                      >
+                        <Play className="w-2.5 h-2.5" />
+                        继续
+                      </button>
+                    )}
+                    <button
+                      onClick={() => onStopRun(r.id)}
+                      className="flex-1 inline-flex items-center justify-center gap-1 py-1 rounded border border-zinc-700 hover:bg-zinc-800 text-[10px] font-medium text-zinc-200"
+                    >
+                      <Square className="w-2.5 h-2.5" />
+                      终止
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
         <div className="flex items-center justify-between text-[11px]">

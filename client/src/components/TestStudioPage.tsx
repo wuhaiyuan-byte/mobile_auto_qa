@@ -31,6 +31,7 @@ import {
   Search,
   X,
   SlidersHorizontal,
+  Monitor,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
@@ -50,11 +51,15 @@ interface TestStudioPageProps {
   activeDevice: DeviceItem | null;
   onSelectDevice: (d: DeviceItem) => void;
   onSuitesChanged: () => Promise<void>;
-  currentRun: TestReport | null;
+  /** 所有活动任务（可能同时有多个在跑） */
+  runs: TestReport[];
+  /** 当前正在监视的任务（决定右侧实时画面显示哪台机器） */
+  selectedRun: TestReport | null;
+  onSelectRun: (runId: string) => void;
   onRunStarted: (run: TestReport) => void;
-  onPauseRun: () => void;
-  onResumeRun: () => void;
-  onStopRun: () => void;
+  onPauseRun: (runId?: string) => void;
+  onResumeRun: (runId?: string) => void;
+  onStopRun: (runId?: string) => void;
   onOpenReport: (reportId: string) => void;
 }
 
@@ -127,7 +132,9 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
   activeDevice,
   onSelectDevice,
   onSuitesChanged,
-  currentRun,
+  runs,
+  selectedRun,
+  onSelectRun,
   onRunStarted,
   onPauseRun,
   onResumeRun,
@@ -181,29 +188,93 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
   const [screenNonce] = useState(Date.now());
   const [settingsReadySerial, setSettingsReadySerial] = useState<string | null>(null);
 
-  const isRunning = currentRun?.status === 'running';
-  const isPaused = currentRun?.status === 'paused';
-  const isActive = isRunning || isPaused;
+  // ── 执行台 ────────────────────────────────────────────────
+  // 「这次跑用哪台机器」是**执行台自己的选择**，和全局的 activeDevice 分开：
+  // 否则在设备页改一下当前设备，编排页要跑的机器就悄悄变了。
+  const [runDeviceSerial, setRunDeviceSerial] = useState<string>(activeDevice?.serial || '');
+  // 右侧监视器默认收起 —— 编辑计划时用户不需要实时画面
+  const [monitorOpen, setMonitorOpen] = useState(false);
+  // 执行台上的提示（如设备离线）
+  const [runHint, setRunHint] = useState('');
 
+  // 全局 activeDevice 变化时（比如首次加载），同步执行台的默认设备。
+  // 并记住用户上次的选择 —— 否则每次刷新页面执行台都会跳到「第一个在线设备」。
   useEffect(() => {
     if (!activeDevice) return;
+    setRunDeviceSerial((prev) => {
+      if (prev && devices.some((d) => d.serial === prev)) return prev;
+      let remembered = '';
+      try {
+        remembered = localStorage.getItem('autoqa_studio_run_device') || '';
+      } catch {}
+      if (remembered && devices.some((d) => d.serial === remembered)) return remembered;
+      return activeDevice.serial;
+    });
+  }, [activeDevice?.serial, devices.length]);
+
+  // 用户改了执行设备 → 记住
+  useEffect(() => {
+    if (!runDeviceSerial) return;
+    try {
+      localStorage.setItem('autoqa_studio_run_device', runDeviceSerial);
+    } catch {}
+  }, [runDeviceSerial]);
+
+  // 执行台选中的设备对象。
+  // 注意：编排**已有任务在跑**时，设备被那个任务锁定 ——
+  // 显示的必须是任务真正在用的机器，不能是执行台里另选的一台。
+  const runDevice = useMemo(() => {
+    const bySerial = devices.find((d) => d.serial === runDeviceSerial);
+    return bySerial || activeDevice || devices[0] || null;
+  }, [devices, runDeviceSerial, activeDevice]);
+
+  // 监视器显示的设备 = **当前任务用的机器**（不是全局 activeDevice）
+  // 否则多任务并行时，画面跟任务对不上 —— 看的是 A 的画面，播的是 B 的日志。
+  const monitorDevice = useMemo(() => {
+    if (!selectedRun) return runDevice;
+    const bySerial = devices.find((d) => d.serial === selectedRun.deviceSerial);
+    if (bySerial) return bySerial;
+    const byName = devices.find((d) => d.name === selectedRun.deviceName);
+    return byName || runDevice;
+  }, [selectedRun, devices, runDevice]);
+
+  // 被监视任务的状态
+  const watchedRun = selectedRun;
+  const watchedRunning = watchedRun?.status === 'running';
+  const watchedPaused = watchedRun?.status === 'paused';
+  const watchedActive = watchedRunning || watchedPaused;
+
+  // 本编排是否已经有任务在跑（同一份编排）
+  const ownRunning = runs.find((r) => r.suiteId === draft?.id && (r.status === 'running' || r.status === 'paused'));
+  // 执行台上「运行」按钮对应的是**本次要跑的任务**：
+  // 同一编排已有任务在跑 → 控制它；否则 → 新起一个
+  const controlledRun = ownRunning || null;
+
+  const isRunning = watchedRunning;
+  const isPaused = watchedPaused;
+  const isActive = watchedActive;
+
+  useEffect(() => {
+    // 监视器的画面设备可能和全局 activeDevice 不同（多任务时各跑各的机器），
+    // 所以这里要跟着 monitorDevice 走。
+    if (!monitorDevice) return;
     let cancelled = false;
     setSettingsReadySerial(null);
     api
-      .getDeviceSettings(activeDevice.serial)
+      .getDeviceSettings(monitorDevice.serial)
       .then((res) => {
         if (!cancelled) {
           setDeviceSettings(res);
-          setSettingsReadySerial(activeDevice.serial);
+          setSettingsReadySerial(monitorDevice.serial);
         }
       })
       .catch(() => {
-        if (!cancelled) setSettingsReadySerial(activeDevice.serial);
+        if (!cancelled) setSettingsReadySerial(monitorDevice.serial);
       });
     return () => {
       cancelled = true;
     };
-  }, [activeDevice?.serial]);
+  }, [monitorDevice?.serial]);
 
   useEffect(() => {
     if (!selectedSuiteId && suites.length > 0) {
@@ -416,15 +487,26 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
 
   const handleStartRun = async () => {
     if (!draft) return;
+    const device = runDevice;
+    if (!device) return;
+    if (!device.online && device.mode !== 'demo') {
+      setRunHint('目标设备当前离线 —— 请先在设备中心重连，或换一台在线设备再运行。');
+      return;
+    }
+    setRunHint('');
     await api.updateSuite(draft.id, draft);
     await onSuitesChanged();
     const run = await api.startRun({
       suiteId: draft.id,
-      deviceSerial: activeDevice?.serial || 'DEMO-ANDROID-001',
-      deviceName: activeDevice?.name || '虚拟演示机',
-      executionMode: execMode,
+      deviceSerial: device.serial,
+      deviceName: device.name,
+      executionMode: device.mode === 'demo' ? 'demo' : execMode,
     });
     onRunStarted(run);
+    // 跑起来就把监视器打开并切到这个任务 —— 用户马上能看到画面和进度
+    onSelectRun(run.id);
+    setMonitorOpen(true);
+    setMonitorTab('screen');
   };
 
   return (
@@ -462,68 +544,159 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
             <Upload className="w-3.5 h-3.5" />
             导入 YAML
           </button>
-
-          <div className="h-5 w-px bg-zinc-200 mx-0.5 hidden sm:block" />
-
-          <select
-            value={activeDevice?.serial || ''}
-            onChange={(e) => {
-              const d = devices.find((x) => x.serial === e.target.value);
-              if (d) onSelectDevice(d);
-            }}
-            title="运行时动态注入的目标设备（不写入脚本 YAML）"
-            className="px-3 py-2 text-xs font-mono border border-zinc-300 rounded-md bg-white focus:outline-none focus:border-zinc-950"
-          >
-            {devices.map((d) => (
-              <option key={d.id} value={d.serial}>
-                {d.name} ({d.online ? '在线' : '离线'})
-              </option>
-            ))}
-          </select>
-
-          {!isActive ? (
-            <button
-              onClick={handleStartRun}
-              disabled={!draft}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
-            >
-              <Play className="w-3.5 h-3.5" />
-              运行当前套件
-            </button>
-          ) : (
-            <>
-              {isRunning ? (
-                <button
-                  onClick={onPauseRun}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-zinc-950 bg-white text-zinc-950 text-xs font-medium hover:bg-zinc-100"
-                >
-                  <Pause className="w-3.5 h-3.5" />
-                  暂停
-                </button>
-              ) : (
-                <button
-                  onClick={onResumeRun}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800"
-                >
-                  <Play className="w-3.5 h-3.5" />
-                  继续执行
-                </button>
-              )}
-              <button
-                onClick={onStopRun}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800"
-              >
-                <Square className="w-3.5 h-3.5" />
-                终止任务
-              </button>
-            </>
-          )}
         </div>
       </div>
 
-      {/* 3-Column Studio */}
+      {/* ── 执行台 ──────────────────────────────────────────────
+          「跑哪台机器 + 怎么控制」全部收在这一条里，和上面的编辑工具彻底分开。
+          机器选择是**显式绑定**：用户一眼看得见当前编排要跑在哪台机器上。 */}
+      <div className="rounded-lg border border-zinc-300 bg-white overflow-hidden">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-3 px-4 py-3">
+          {/* 编排身份 */}
+          <div className="min-w-0 flex-1">
+            <div className="text-[10px] font-mono uppercase tracking-wide text-zinc-400">
+              本次执行的编排
+            </div>
+            <div className="flex items-center gap-2 mt-0.5 min-w-0">
+              <span className="text-sm font-semibold text-zinc-950 truncate">
+                {draft?.name || '未选择用例'}
+              </span>
+              {draft?.miniAppName && (
+                <span className="text-[11px] text-zinc-500 truncate shrink-0">
+                  · {draft.miniAppName}
+                </span>
+              )}
+              <span className="text-[11px] font-mono text-zinc-400 shrink-0">
+                {draft?.steps.length || 0} 步
+              </span>
+            </div>
+          </div>
+
+          {/* 绑定的执行设备 */}
+          <div className="flex items-center gap-2">
+            <span className="text-[10px] font-mono uppercase tracking-wide text-zinc-400 shrink-0">
+              执行设备
+            </span>
+            <div className="relative">
+              <select
+                value={runDevice?.serial || ''}
+                onChange={(e) => setRunDeviceSerial(e.target.value)}
+                title="这台机器会被绑定到本次编排的运行（不写入脚本 YAML）"
+                className="pl-2.5 pr-7 py-1.5 text-xs font-mono border border-zinc-300 rounded-md bg-white focus:outline-none focus:border-zinc-950 appearance-none"
+              >
+                {devices.map((d) => (
+                  <option key={d.id} value={d.serial}>
+                    {d.name} ({d.online ? '在线' : '离线'})
+                  </option>
+                ))}
+              </select>
+              <span
+                className={`absolute right-2 top-1/2 -translate-y-1/2 w-1.5 h-1.5 rounded-full pointer-events-none ${
+                  runDevice?.online ? 'bg-emerald-500' : 'bg-zinc-300'
+                }`}
+              />
+            </div>
+            {runDevice && !runDevice.online && runDevice.mode !== 'demo' && (
+              <span className="text-[11px] text-amber-600 whitespace-nowrap">设备离线</span>
+            )}
+            {controlledRun && (
+              <span className="text-[11px] text-zinc-500 whitespace-nowrap">
+                当前任务在 {controlledRun.deviceName} 上跑
+              </span>
+            )}
+          </div>
+
+          <div className="h-6 w-px bg-zinc-200 hidden lg:block" />
+
+          {/* 运行控制 */}
+          <div className="flex items-center gap-2">
+            {!controlledRun ? (
+              <button
+                onClick={handleStartRun}
+                disabled={!draft || !runDevice}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
+              >
+                <Play className="w-3.5 h-3.5" />
+                运行此编排
+              </button>
+            ) : (
+              <>
+                {controlledRun.status === 'running' ? (
+                  <button
+                    onClick={() => onPauseRun(controlledRun.id)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-zinc-300 bg-white text-zinc-900 text-xs font-medium hover:border-zinc-950 transition-colors"
+                  >
+                    <Pause className="w-3.5 h-3.5" />
+                    暂停
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => onResumeRun(controlledRun.id)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    继续
+                  </button>
+                )}
+                <button
+                  onClick={() => onStopRun(controlledRun.id)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-zinc-300 bg-white text-zinc-900 text-xs font-medium hover:border-zinc-950 transition-colors"
+                >
+                  <Square className="w-3.5 h-3.5" />
+                  终止
+                </button>
+                <button
+                  onClick={() => {
+                    onSelectRun(controlledRun.id);
+                    setMonitorOpen(true);
+                    setMonitorTab('screen');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-xs font-medium text-zinc-600 hover:text-zinc-950 transition-colors"
+                  title="打开这个任务的实时画面"
+                >
+                  <Monitor className="w-3.5 h-3.5" />
+                  看画面
+                </button>
+                {/* 同一份编排也能在另一台机器上再跑一个（平台支持并发） */}
+                <button
+                  onClick={handleStartRun}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-xs font-medium text-zinc-500 hover:text-zinc-950 transition-colors border border-dashed border-zinc-300"
+                  title="在另一台设备上再跑一份同样的编排"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  再跑一个
+                </button>
+              </>
+            )}
+            {/* 还没有任务在跑时，也能打开执行台机器的画面（调试用） */}
+            {!controlledRun && !monitorOpen && (
+              <button
+                onClick={() => {
+                  if (runs[0]) onSelectRun(runs[0].id);
+                  setMonitorOpen(true);
+                  setMonitorTab('screen');
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-xs font-medium text-zinc-600 hover:text-zinc-950 transition-colors"
+                title="打开执行设备的实时画面"
+              >
+                <Monitor className="w-3.5 h-3.5" />
+                看画面
+              </button>
+            )}
+          </div>
+        </div>
+
+        {runHint && (
+          <div className="px-4 py-2 bg-amber-50 border-t border-amber-200 text-[11px] text-amber-800">
+            {runHint}
+          </div>
+        )}
+      </div>
+
+      {/* Studio Grid —— 右侧监视器可收起：
+          编辑计划时用户不需要实时画面，把空间全部让给编排区（5 → 9 栏）。 */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Left: Project-Grouped Suites Tree */}
+        {/* Left: Project-Grouped Suites Tree + Running Tasks */}
         <div className="lg:col-span-3 bg-white border border-zinc-200 rounded-lg p-3.5 flex flex-col">
           <div className="flex items-center justify-between gap-2 mb-2.5">
             <span className="text-xs font-semibold text-zinc-950">项目与套件</span>
@@ -577,7 +750,7 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
             />
           </div>
 
-          <div className="space-y-2 flex-1 overflow-y-auto max-h-[640px] pr-0.5">
+          <div className="space-y-2 flex-1 min-h-[160px] max-h-[52vh] overflow-y-auto pr-0.5">
             {groupedSuites.map(([projectName, list]) => {
               const collapsed = Boolean(collapsedProjects[projectName]);
               return (
@@ -674,10 +847,109 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
               );
             })}
           </div>
+
+          {/* ── 正在运行的任务 ───────────────────────────────────
+              点进去 → 右侧打开该任务的实时画面。
+              平台支持多任务并发，所以这里是一个列表而不是单条状态。 */}
+          <div className="mt-3 pt-3 border-t border-zinc-200">
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-950">
+                正在跑的任务
+                {runs.length > 0 && (
+                  <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-zinc-900 text-white">
+                    {runs.length}
+                  </span>
+                )}
+              </span>
+              {monitorOpen && (
+                <button
+                  onClick={() => setMonitorOpen(false)}
+                  className="text-[10px] underline text-zinc-500 hover:text-zinc-950"
+                  title="收起实时画面，把空间让给编排"
+                >
+                  收起画面
+                </button>
+              )}
+            </div>
+
+            {runs.length === 0 ? (
+              <div className="text-[11px] text-zinc-400 py-3 px-2 bg-zinc-50 rounded border border-dashed border-zinc-200">
+                暂无运行中的任务。选好执行设备后点上方「运行此编排」，任务会出现在这里。
+              </div>
+            ) : (
+              <div className="space-y-1.5 max-h-[220px] overflow-y-auto pr-0.5">
+                {runs.map((r) => {
+                  const active = r.id === selectedRun?.id;
+                  const done = r.steps.filter((s) => s.status === 'passed' || s.status === 'failed').length;
+                  const total = r.steps.length || r.summary?.total || 0;
+                  const pct = total ? Math.round((done / total) * 100) : 0;
+                  return (
+                    <button
+                      key={r.id}
+                      onClick={() => {
+                        onSelectRun(r.id);
+                        setMonitorOpen(true);
+                        setMonitorTab('screen');
+                      }}
+                      className={`w-full text-left p-2.5 rounded border transition-colors ${
+                        active
+                          ? 'border-zinc-950 bg-zinc-950 text-white'
+                          : 'border-zinc-200 bg-white hover:border-zinc-400 hover:bg-zinc-50'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {r.status === 'running' ? (
+                            <Loader2 className="w-3 h-3 text-zinc-900 animate-spin shrink-0" />
+                          ) : (
+                            <Pause className="w-3 h-3 text-zinc-500 shrink-0" />
+                          )}
+                          <span className="text-xs font-medium truncate">{r.suiteName || '测试任务'}</span>
+                        </div>
+                        <span
+                          className={`text-[9px] font-mono uppercase px-1.5 py-0.2 rounded shrink-0 ${
+                            active ? 'bg-zinc-800 text-zinc-300' : 'bg-zinc-100 text-zinc-500'
+                          }`}
+                        >
+                          {r.status === 'running' ? '运行中' : '已暂停'}
+                        </span>
+                      </div>
+                      <div
+                        className={`mt-1 text-[10px] font-mono flex items-center justify-between gap-2 ${
+                          active ? 'text-zinc-400' : 'text-zinc-500'
+                        }`}
+                      >
+                        <span className="truncate">{r.deviceName}</span>
+                        <span className="shrink-0">
+                          {done}/{total || '?'}
+                        </span>
+                      </div>
+                      <div
+                        className={`mt-1.5 h-1 rounded-full overflow-hidden ${
+                          active ? 'bg-zinc-700' : 'bg-zinc-200'
+                        }`}
+                      >
+                        <div
+                          className={`h-full rounded-full ${
+                            active ? 'bg-white' : 'bg-zinc-900'
+                          }`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Center: Visual Step Editor / Device-Agnostic YAML View */}
-        <div className="lg:col-span-5 bg-white border border-zinc-200 rounded-lg p-4 flex flex-col">
+        <div
+          className={`bg-white border border-zinc-200 rounded-lg p-4 flex flex-col ${
+            monitorOpen ? 'lg:col-span-5' : 'lg:col-span-9'
+          }`}
+        >
           {draft ? (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-zinc-100">
@@ -938,7 +1210,9 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
           )}
         </div>
 
-        {/* Right: Live Phone Screen + Runner Console */}
+        {/* Right: Live Phone Screen + Runner Console
+            只有需要看画面时才出现 —— 编辑计划时它会把编排区挤窄。 */}
+        {monitorOpen && (
         <div className="lg:col-span-4 bg-white border border-zinc-200 rounded-lg p-4 flex flex-col">
           <div className="flex items-center justify-between gap-2 pb-3 border-b border-zinc-100">
             <div className="inline-flex rounded-md border border-zinc-200 p-0.5 bg-zinc-50">
@@ -965,11 +1239,11 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
               </button>
             </div>
 
-            {currentRun && !isActive && (
+            {watchedRun && !watchedActive && (
               <div className="flex items-center gap-1.5">
-                {currentRun.midsceneReportUrl && (
+                {watchedRun.midsceneReportUrl && (
                   <a
-                    href={currentRun.midsceneReportUrl}
+                    href={watchedRun.midsceneReportUrl}
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 px-2 py-1 rounded border border-zinc-950 text-zinc-950 text-[11px] font-medium hover:bg-zinc-950 hover:text-white transition-colors"
@@ -979,7 +1253,7 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                   </a>
                 )}
                 <button
-                  onClick={() => onOpenReport(currentRun.id)}
+                  onClick={() => onOpenReport(watchedRun.id)}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded bg-zinc-950 text-white text-[11px] font-medium hover:bg-zinc-800"
                 >
                   <FileBarChart2 className="w-3 h-3" />
@@ -987,17 +1261,35 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                 </button>
               </div>
             )}
+
+            <button
+              onClick={() => setMonitorOpen(false)}
+              className="p-1 rounded text-zinc-400 hover:text-zinc-950 hover:bg-zinc-100"
+              title="收起实时画面（把空间让给编排）"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* 被监视任务的身份 —— 让用户明确知道「现在看的是哪个任务、哪台机器」 */}
+          <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px]">
+            <span className="font-medium text-zinc-900 truncate">
+              {watchedRun?.suiteName || '实时画面'}
+            </span>
+            <span className="text-zinc-500 font-mono truncate shrink-0">
+              {monitorDevice?.name || '—'}
+            </span>
           </div>
 
           {/* Live Phone Screen Preview right inside Test Studio */}
           {monitorTab === 'screen' && (
             <div className="mt-3 flex flex-col items-center space-y-3">
-              {activeDevice && activeDevice.online ? (
+              {monitorDevice && monitorDevice.online ? (
                 <>
                   <div className="w-full flex items-center justify-between text-[11px] font-mono text-zinc-500">
                     <span className="inline-flex items-center gap-1.5 truncate">
                       <Radio className="w-3 h-3 text-zinc-900 animate-pulse shrink-0" />
-                      {activeDevice.name}
+                      {monitorDevice.name}
                     </span>
                     <button
                       onClick={() => setShowLiveScreen((v) => !v)}
@@ -1016,12 +1308,12 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                         }}
                         className="rounded-[22px] border-[5px] border-zinc-900 bg-zinc-950 overflow-hidden shadow-sm shrink-0 flex items-center justify-center"
                       >
-                        {settingsReadySerial === activeDevice.serial &&
-                        activeDevice.mode !== 'demo' &&
+                        {settingsReadySerial === monitorDevice.serial &&
+                        monitorDevice.mode !== 'demo' &&
                         deviceSettings.streamMode === 'scrcpy' ? (
                           <ScrcpyPlayer
-                            key={activeDevice.serial}
-                            serial={activeDevice.serial}
+                            key={monitorDevice.serial}
+                            serial={monitorDevice.serial}
                             maxSize={Math.max(720, Math.round(deviceSettings.streamWidth * 2))}
                             fps={deviceSettings.streamFps || 30}
                             bitrate={deviceSettings.streamBitrate || 2000000}
@@ -1029,10 +1321,10 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                             screenHeight={deviceSettings.screenHeight}
                             reconnectKey={screenNonce}
                             onTap={(x, y) => {
-                              api.deviceAction(activeDevice.serial, { type: 'tap', x, y });
+                              api.deviceAction(monitorDevice.serial, { type: 'tap', x, y });
                             }}
                             onSwipe={(x1, y1, x2, y2) => {
-                              api.deviceAction(activeDevice.serial, {
+                              api.deviceAction(monitorDevice.serial, {
                                 type: 'swipe',
                                 x1,
                                 y1,
@@ -1048,9 +1340,9 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                         ) : (
                           <img
                             src={
-                              activeDevice.mode !== 'demo' && deviceSettings.streamMode === 'mjpeg'
-                                ? `/api/devices/${encodeURIComponent(activeDevice.serial)}/stream?w=${deviceSettings.streamWidth}&fps=${deviceSettings.streamFps || 30}&bitrate=${deviceSettings.streamBitrate}&t=${screenNonce}`
-                                : `/api/devices/${encodeURIComponent(activeDevice.serial)}/screenshot?fast=1&t=${screenNonce}`
+                              monitorDevice.mode !== 'demo' && deviceSettings.streamMode === 'mjpeg'
+                                ? `/api/devices/${encodeURIComponent(monitorDevice.serial)}/stream?w=${deviceSettings.streamWidth}&fps=${deviceSettings.streamFps || 30}&bitrate=${deviceSettings.streamBitrate}&t=${screenNonce}`
+                                : `/api/devices/${encodeURIComponent(monitorDevice.serial)}/screenshot?fast=1&t=${screenNonce}`
                             }
                             alt="Live test screen"
                             className="w-full h-full object-contain block"
@@ -1070,9 +1362,9 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                 </div>
               )}
 
-              {currentRun && (
+              {watchedRun && (
                 <div className="w-full bg-zinc-950 text-zinc-200 rounded-md p-2.5 font-mono text-[10px] max-h-[140px] overflow-y-auto leading-relaxed">
-                  {currentRun.logs.slice(-8).map((line, i) => (
+                  {watchedRun.logs.slice(-8).map((line, i) => (
                     <div key={i} className="break-all">
                       {line}
                     </div>
@@ -1082,7 +1374,7 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
             </div>
           )}
 
-          {monitorTab === 'logs' && (!currentRun ? (
+          {monitorTab === 'logs' && (!watchedRun ? (
             <div className="flex-1 flex flex-col items-center justify-center text-center py-12 px-4">
               <div className="w-10 h-10 rounded-full border border-zinc-200 bg-zinc-50 flex items-center justify-center mb-3">
                 <Play className="w-4 h-4 text-zinc-500" />
@@ -1094,8 +1386,8 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
             </div>
           ) : (
             <div className="mt-3 flex-1 flex flex-col space-y-3 min-h-0">
-              <div className="space-y-1.5 max-h-[260px] overflow-y-auto pr-1">
-                {currentRun.steps.map((st) => (
+              <div className="space-y-1.5 max-h-[30vh] overflow-y-auto pr-1">
+                {watchedRun.steps.map((st) => (
                   <div
                     key={st.id}
                     className="p-2.5 rounded border border-zinc-200 bg-zinc-50/70 flex items-start justify-between gap-2"
@@ -1125,7 +1417,7 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
               </div>
 
               <div className="flex-1 bg-zinc-950 text-zinc-200 rounded-md p-3 font-mono text-[11px] overflow-y-auto max-h-[300px] leading-relaxed">
-                {currentRun.logs.map((line, i) => (
+                {watchedRun.logs.map((line, i) => (
                   <div key={i} className="break-all">
                     {line}
                   </div>
@@ -1134,6 +1426,7 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
             </div>
           ))}
         </div>
+        )}
       </div>
 
       {/* Import Standard YAML Modal */}

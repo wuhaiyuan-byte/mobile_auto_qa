@@ -370,6 +370,10 @@ export const api = {
 
   getActiveRun: () => request<{ active: TestReport | null }>('/api/runs/active'),
 
+  /** 所有正在跑/暂停的任务（平台支持多任务并发） */
+  getActiveRuns: () =>
+    request<{ active: TestReport | null; runs: TestReport[] }>('/api/runs/active'),
+
   pauseRun: (id: string) =>
     request<{ ok: boolean; run: TestReport }>(`/api/runs/${encodeURIComponent(id)}/pause`, {
       method: 'POST',
