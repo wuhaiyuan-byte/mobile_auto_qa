@@ -22,6 +22,7 @@ const iosRegister = require('./iosRegister');
 const iosModel = require('./iosModel');
 const iosAutoReconnect = require('./iosAutoReconnect');
 const { deviceIdentityKey } = require('./deviceIdentity');
+const { extractRunError, pickKeyLogLines, parsePhasesFromLogs } = require('./runDiagnostics');
 const { scalePngToJpeg } = require('./pngScaler');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
 const { runNativeLiveTest, normalizeChatEndpoint, postJsonIpv4 } = require('./visionRunner');
@@ -3638,6 +3639,23 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
   const d = blindTest.getDepth(depth);
   const blocks = buildMidsceneBlocks(suite, run.deviceSerial, modelConfig);
 
+  // ── 阶段追踪 ────────────────────────────────────────────
+  // 用户要能在跑的过程中看到「现在到哪一步了」。所以这里维护一个
+  // 结构化的阶段列表，实时写进 run，界面直接渲染成时间线。
+  const phase = (key, label, patch = {}) => {
+    const list = run.phases || (run.phases = []);
+    let p = list.find((x) => x.key === key);
+    if (!p) {
+      p = { key, label, status: 'pending', startedAt: null, elapsedMs: 0, detail: '' };
+      list.push(p);
+    }
+    Object.assign(p, patch);
+    return p;
+  };
+  phase('explore', '① 探索摸底', { status: 'running', startedAt: Date.now() });
+  phase('plan', '② 规划', { status: 'pending' });
+  phase('exec', '③ 按计划执行', { status: 'pending' });
+
   // 计划复用（回归模式）：同主题 + 同档位已有计划时直接复用，跳过探索。
   // 这样第二次跑同一主题就是一条**固定路径的标准回归用例**：路径一致、耗时可比、
   // 加载耗时的冷热差异也能稳定复现。
@@ -3651,6 +3669,21 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
     run.logs.push(
       `[${nowTime()}] 复用已有测试计划（${planKey}，规划于 ${storedPlan.updatedAt}）—— 回归模式，跳过探索阶段`
     );
+    phase('explore', '① 探索摸底', {
+      status: 'skipped',
+      elapsedMs: 0,
+      detail: `复用已有计划，跳过探索`,
+    });
+    phase('plan', '② 规划', {
+      status: 'skipped',
+      elapsedMs: 0,
+      detail: `复用 ${storedPlan.steps.length} 步已有计划`,
+    });
+    phase('exec', '③ 按计划执行', {
+      status: 'running',
+      startedAt: Date.now(),
+      detail: `${storedPlan.steps.length} 步`,
+    });
     const reuseYaml = blindTest.buildExecutionYaml({
       plannedSteps: storedPlan.steps,
       deviceBlock: blocks.deviceBlock,
@@ -3663,6 +3696,11 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
       label: `③ 按计划执行 · ${storedPlan.steps.length} 步（复用计划）`,
       tmpSuffix: 'exec',
       modelConfig,
+    });
+    phase('exec', '③ 按计划执行', {
+      status: reuseExecution.ok ? 'passed' : 'failed',
+      elapsedMs: reuseExecution.elapsed,
+      detail: `${storedPlan.steps.length} 步 · 退出码 ${reuseExecution.code}`,
     });
     return {
       execution: reuseExecution,
@@ -3694,16 +3732,35 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
     tmpSuffix: 'explore',
     modelConfig,
   });
+  phase('explore', '① 探索摸底', {
+    status: explore.ok ? 'passed' : 'failed',
+    elapsedMs: explore.elapsed,
+    detail: explore.ok ? '探索完成' : `退出码 ${explore.code}`,
+  });
   if (!explore.reportFile) {
     run.logs.push(`[${nowTime()}] 探索阶段未产出报告，跳过三段式`);
+    phase('plan', '② 规划', { status: 'skipped', detail: '探索未产出报告' });
+    phase('exec', '③ 按计划执行', { status: 'skipped', detail: '探索未产出报告' });
     return { execution: explore, blind: null };
   }
   const exploreParsed = parseMidsceneReport(explore.reportFile);
   const observations = blindTest.extractObservations(exploreParsed);
   run.logs.push(`[${nowTime()}] 探索阶段记录到 ${observations.length} 个观察点`);
+  phase('explore', '① 探索摸底', {
+    status: explore.ok ? 'passed' : 'failed',
+    elapsedMs: explore.elapsed,
+    detail: `发现 ${observations.length} 个观察点`,
+  });
 
   // ② 规划
+  const planStartedAt = Date.now();
+  phase('plan', '② 规划', { status: 'running', startedAt: planStartedAt });
   const plan = await planBlindTest({ run, theme, depth, observations, modelConfig });
+  phase('plan', '② 规划', {
+    status: 'passed',
+    elapsedMs: Date.now() - planStartedAt,
+    detail: `清单 ${plan.inventory.length} 项 · 计划 ${plan.steps.length} 步`,
+  });
 
   // 存下计划，供下次同主题回归复用
   try {
@@ -3728,12 +3785,22 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
     agentBlock: blocks.agentBlock,
     theme,
   });
+  phase('exec', '③ 按计划执行', {
+    status: 'running',
+    startedAt: Date.now(),
+    detail: `${plan.steps.length} 步`,
+  });
   const execution = await runMidscenePhase({
     run,
     yamlText: execYaml,
     label: `③ 按计划执行 · ${plan.steps.length} 步`,
     tmpSuffix: 'exec',
     modelConfig,
+  });
+  phase('exec', '③ 按计划执行', {
+    status: execution.ok ? 'passed' : 'failed',
+    elapsedMs: execution.elapsed,
+    detail: `${plan.steps.length} 步 · 退出码 ${execution.code}`,
   });
 
   return {
@@ -4053,6 +4120,42 @@ app.post('/api/runs/start', (req, res) => {
   res.json(run);
 });
 
+/**
+ * 给 run / report 补上「诊断信息」。
+ *
+ * 为什么在读取时算而不是写入时算：
+ *   ① 日志有 100~200 行，逐处 push 时解析太浪费；
+ *   ② **历史报告也能受益** —— 以前跑失败的任务，
+ *      现在打开也能立刻看到「失败原因」和人话建议。
+ */
+function withDiagnostics(run) {
+  if (!run) return run;
+  try {
+    run.errorSummary = extractRunError(run.logs) || null;
+    run.keyLogs = pickKeyLogLines(run.logs);
+    run.logCount = (run.logs || []).length;
+    // 阶段进度：新任务在运行时就有结构化数据；历史报告从日志反推
+    if (!run.phases || !run.phases.length) {
+      const parsed = parsePhasesFromLogs(run.logs);
+      if (parsed) run.phases = parsed;
+    }
+    // 当前执行到第几步（从 Midscene 的 `◌ N. 标题` 行反推）
+    const logs = run.logs || [];
+    for (let i = logs.length - 1; i >= 0; i -= 1) {
+      const m = String(logs[i]).match(/[◌✔✓✘✗❌]\s*(\d+)[.、]\s*(.+?)\s*$/u);
+      if (m) {
+        run.currentStep = {
+          index: Number(m[1]),
+          title: m[2].replace(/\s+$/u, ''),
+          status: /[✔✓]/u.test(m[0]) ? 'passed' : /[✘✗❌]/u.test(m[0]) ? 'failed' : 'running',
+        };
+        break;
+      }
+    }
+  } catch {}
+  return run;
+}
+
 app.get('/api/runs/active', (_req, res) => {
   // 返回**所有**活动任务 —— 之前只返回第一个，
   // 于是同时跑第二个任务时，第一个就从界面上「消失」了。
@@ -4064,7 +4167,7 @@ app.get('/api/runs/active', (_req, res) => {
     }
   }
   runs.sort((a, b) => String(b.startedAt || '').localeCompare(String(a.startedAt || '')));
-  res.json({ active: runs[0] || null, runs });
+  res.json({ active: runs[0] || null, runs: runs.map(withDiagnostics) });
 });
 
 app.post('/api/runs/:id/pause', (req, res) => {
@@ -4093,10 +4196,10 @@ app.post('/api/runs/:id/stop', (req, res) => {
 
 app.get('/api/runs/:id', (req, res) => {
   const live = activeRuns.get(req.params.id);
-  if (live) return res.json(live);
+  if (live) return res.json(withDiagnostics(live));
   const store = readStore();
   const saved = (store.reports || []).find((r) => r.id === req.params.id);
-  if (saved) return res.json(saved);
+  if (saved) return res.json(withDiagnostics(saved));
   return res.status(404).json({ error: 'Run not found' });
 });
 
@@ -4155,7 +4258,7 @@ app.get('/api/midscene-reports/:filename/flow', (req, res) => {
 // ==================== REPORTS ====================
 app.get('/api/reports', (_req, res) => {
   const store = readStore();
-  res.json(store.reports || []);
+  res.json((store.reports || []).map(withDiagnostics));
 });
 
 app.get('/api/reports/:id', (req, res) => {

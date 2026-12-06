@@ -132,9 +132,12 @@ export interface BlindTestResult {
   inventory: { name: string; detail: string }[];
   /** 规划步骤：两层（业务标题 + 可执行指令） */
   plannedSteps: { title: string; instruction: string; checks: string }[];
-  planSource: 'model' | 'fallback';
+  planSource: 'model' | 'fallback' | 'reused';
   explorationReportUrl?: string | null;
   explorationElapsedMs?: number;
+  /** 阶段耗时（兼容旧字段） */
+  planningElapsedMs?: number;
+  executionElapsedMs?: number;
 }
 
 export interface TestSuite {
@@ -161,10 +164,50 @@ export interface RunStepResult {
   message: string;
 }
 
+/** 盲测三段式的一个阶段（探索 / 规划 / 执行） */
+export interface RunPhase {
+  key: 'explore' | 'plan' | 'exec' | string;
+  label: string;
+  status: 'pending' | 'running' | 'passed' | 'failed' | 'skipped';
+  startedAt?: number | null;
+  elapsedMs?: number;
+  detail?: string;
+}
+
+/** 从日志里提取出来的失败原因 + 可执行建议 */
+export interface RunErrorSummary {
+  title: string;
+  message: string;
+  advice: string;
+  hint?: string;
+  at?: string;
+  /** 出错发生在哪个阶段 */
+  phase?: string;
+  /** 其它阶段的相关错误（往往是连锁反应） */
+  related?: { phase?: string; title: string; message: string }[];
+}
+
+/** 盲测计划里的一步 */
+export interface BlindPlannedStep {
+  title: string;
+  instruction: string;
+  checks?: string;
+}
+
 export interface TestReport {
   id: string;
   /** 盲测三段式产出 */
   blindTest?: BlindTestResult;
+  /** 三段式阶段进度（探索 / 规划 / 执行） */
+  phases?: RunPhase[];
+  /** 失败原因摘要 + 可执行建议 */
+  errorSummary?: RunErrorSummary | null;
+  /** 日志里的关键行（阶段进展 / 错误），完整日志在 logs 里 */
+  keyLogs?: string[];
+  /** 日志总条数 */
+  logCount?: number;
+  /** 当前执行到第几步 */
+  currentStep?: { index: number; title: string; status: string } | null;
   suiteId: string;
   suiteName: string;
   miniAppName: string;

@@ -32,6 +32,8 @@ import {
   X,
   SlidersHorizontal,
   Monitor,
+  AlertTriangle,
+  Lightbulb,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
@@ -175,7 +177,9 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
     activeDevice?.mode === 'demo' ? 'demo' : 'live'
   );
   const [showLiveScreen, setShowLiveScreen] = useState(true);
-  const [monitorTab, setMonitorTab] = useState<'screen' | 'logs'>('screen');
+  const [monitorTab, setMonitorTab] = useState<'screen' | 'detail' | 'logs'>('screen');
+  // 日志默认只显示关键行（一次盲测有 100~200 行，全看没法看）
+  const [showAllLogs, setShowAllLogs] = useState(false);
   const [deviceSettings, setDeviceSettings] = useState<DeviceDisplaySettings>({
     screenWidth: 1260,
     screenHeight: 2800,
@@ -1229,6 +1233,19 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                 实时画面
               </button>
               <button
+                onClick={() => setMonitorTab('detail')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium ${
+                  monitorTab === 'detail' ? 'bg-zinc-950 text-white' : 'text-zinc-500 hover:text-zinc-900'
+                }`}
+                title="阶段进度、失败原因与测试计划"
+              >
+                <ListChecks className="w-3 h-3" />
+                执行详情
+                {watchedRun?.errorSummary && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-red-500" />
+                )}
+              </button>
+              <button
                 onClick={() => setMonitorTab('logs')}
                 className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium ${
                   monitorTab === 'logs' ? 'bg-zinc-950 text-white' : 'text-zinc-500 hover:text-zinc-900'
@@ -1280,6 +1297,81 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
               {monitorDevice?.name || '—'}
             </span>
           </div>
+
+          {/* ── 阶段时间线（常驻）──────────────────────────────
+              跑的过程中，用户第一眼要看到「现在到哪一步了」。
+              三段式：① 探索 → ② 规划 → ③ 执行。 */}
+          {watchedRun?.phases && watchedRun.phases.length > 0 && (
+            <div className="mt-2.5 space-y-1">
+              {watchedRun.phases.map((ph) => {
+                const tone =
+                  ph.status === 'passed'
+                    ? 'bg-emerald-500'
+                    : ph.status === 'failed'
+                      ? 'bg-red-500'
+                      : ph.status === 'running'
+                        ? 'bg-zinc-900 animate-pulse'
+                        : ph.status === 'skipped'
+                          ? 'bg-zinc-300'
+                          : 'bg-zinc-200';
+                const mark =
+                  ph.status === 'passed' ? '✓' : ph.status === 'failed' ? '✗' : ph.status === 'skipped' ? '–' : '';
+                return (
+                  <div key={ph.key} className="flex items-center gap-2 text-[11px]">
+                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${tone}`} />
+                    <span
+                      className={`font-medium shrink-0 ${
+                        ph.status === 'pending'
+                          ? 'text-zinc-400'
+                          : ph.status === 'failed'
+                            ? 'text-red-700'
+                            : 'text-zinc-800'
+                      }`}
+                    >
+                      {ph.label}
+                    </span>
+                    {ph.detail && (
+                      <span className="text-zinc-500 truncate min-w-0">{ph.detail}</span>
+                    )}
+                    <span className="ml-auto text-zinc-400 font-mono shrink-0">
+                      {ph.status === 'running'
+                        ? '进行中'
+                        : ph.elapsedMs
+                          ? `${(ph.elapsedMs / 1000).toFixed(1)}s`
+                          : ''}
+                      {mark && <span className="ml-1">{mark}</span>}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* 失败原因 —— 最要紧的信息，放在最显眼的位置 */}
+          {watchedRun?.errorSummary && (
+            <div className="mt-2.5 rounded-md border border-red-200 bg-red-50 p-2.5 space-y-1.5">
+              <div className="flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                <span className="text-xs font-semibold text-red-900 truncate">
+                  {watchedRun.errorSummary.title}
+                </span>
+                {watchedRun.errorSummary.at && (
+                  <span className="text-[10px] font-mono text-red-500 ml-auto shrink-0">
+                    {watchedRun.errorSummary.at}
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px] font-mono text-red-800 break-all leading-relaxed max-h-[72px] overflow-y-auto">
+                {watchedRun.errorSummary.message}
+              </div>
+              {watchedRun.errorSummary.advice && (
+                <div className="text-[11px] text-red-900/90 leading-relaxed flex gap-1.5">
+                  <Lightbulb className="w-3 h-3 shrink-0 mt-0.5 text-red-500" />
+                  <span>{watchedRun.errorSummary.advice}</span>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Live Phone Screen Preview right inside Test Studio */}
           {monitorTab === 'screen' && (
@@ -1363,13 +1455,227 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
               )}
 
               {watchedRun && (
-                <div className="w-full bg-zinc-950 text-zinc-200 rounded-md p-2.5 font-mono text-[10px] max-h-[140px] overflow-y-auto leading-relaxed">
-                  {watchedRun.logs.slice(-8).map((line, i) => (
-                    <div key={i} className="break-all">
-                      {line}
-                    </div>
-                  ))}
+                <div className="w-full">
+                  {/* 出错时直接把原因摆出来，不用去翻日志 */}
+                  {watchedRun.errorSummary && (
+                    <button
+                      onClick={() => setMonitorTab('detail')}
+                      className="w-full mb-1.5 flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-red-200 bg-red-50 text-left hover:bg-red-100 transition-colors"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                      <span className="text-[11px] font-medium text-red-900 truncate">
+                        {watchedRun.errorSummary.title}
+                      </span>
+                      <span className="text-[10px] text-red-500 ml-auto shrink-0">查看原因 →</span>
+                    </button>
+                  )}
+                  <div className="w-full bg-zinc-950 text-zinc-200 rounded-md p-2.5 font-mono text-[10px] max-h-[140px] overflow-y-auto leading-relaxed">
+                    {(watchedRun.keyLogs?.length ? watchedRun.keyLogs : watchedRun.logs)
+                      .slice(-8)
+                      .map((line, i) => (
+                        <div key={i} className="break-all">
+                          {line}
+                        </div>
+                      ))}
+                  </div>
                 </div>
+              )}
+            </div>
+          )}
+
+          {monitorTab === 'detail' && (
+            <div className="mt-3 flex-1 flex-col space-y-3 min-h-0 overflow-y-auto pr-1">
+              {!watchedRun ? (
+                <div className="flex flex-col items-center justify-center text-center py-12 px-4">
+                  <div className="w-10 h-10 rounded-full border border-zinc-200 bg-zinc-50 flex items-center justify-center mb-3">
+                    <ListChecks className="w-4 h-4 text-zinc-500" />
+                  </div>
+                  <div className="text-xs font-medium text-zinc-700">等待启动测试任务</div>
+                  <div className="text-[11px] text-zinc-400 mt-1">
+                    这里会展示盲测三段式的阶段进度、测试计划与失败原因。
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {/* 结果概览 */}
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="p-2.5 rounded-md border border-zinc-200 bg-zinc-50">
+                      <div className="text-[10px] font-mono uppercase text-zinc-400">结果</div>
+                      <div
+                        className={`text-xs font-semibold mt-0.5 ${
+                          watchedRun.status === 'passed'
+                            ? 'text-emerald-700'
+                            : watchedRun.status === 'failed'
+                              ? 'text-red-700'
+                              : 'text-zinc-800'
+                        }`}
+                      >
+                        {watchedRun.status === 'passed'
+                          ? '通过'
+                          : watchedRun.status === 'failed'
+                            ? '失败'
+                            : watchedRun.status === 'paused'
+                              ? '已暂停'
+                              : watchedRun.status === 'stopped'
+                                ? '已终止'
+                                : '运行中'}
+                      </div>
+                    </div>
+                    <div className="p-2.5 rounded-md border border-zinc-200 bg-zinc-50">
+                      <div className="text-[10px] font-mono uppercase text-zinc-400">步骤</div>
+                      <div className="text-xs font-semibold mt-0.5 text-zinc-800">
+                        {watchedRun.summary?.passed || 0}/{watchedRun.summary?.total || 0}
+                      </div>
+                    </div>
+                    <div className="p-2.5 rounded-md border border-zinc-200 bg-zinc-50">
+                      <div className="text-[10px] font-mono uppercase text-zinc-400">耗时</div>
+                      <div className="text-xs font-semibold mt-0.5 text-zinc-800">
+                        {watchedRun.durationMs
+                          ? `${(watchedRun.durationMs / 1000).toFixed(1)}s`
+                          : '—'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 失败原因（详版） */}
+                  {watchedRun.errorSummary && (
+                    <div className="rounded-md border border-red-200 bg-red-50 p-3 space-y-2">
+                      <div className="flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+                        <span className="text-xs font-semibold text-red-900">
+                          {watchedRun.errorSummary.title}
+                        </span>
+                        {watchedRun.errorSummary.at && (
+                          <span className="text-[10px] font-mono text-red-400 ml-auto">
+                            {watchedRun.errorSummary.at}
+                          </span>
+                        )}
+                      </div>
+                      <pre className="text-[10px] font-mono text-red-800 whitespace-pre-wrap break-all bg-red-100/60 rounded p-2 leading-relaxed max-h-[160px] overflow-y-auto">
+                        {watchedRun.errorSummary.message}
+                      </pre>
+                      {watchedRun.errorSummary.advice && (
+                        <div className="text-[11px] text-red-900 leading-relaxed flex gap-1.5">
+                          <Lightbulb className="w-3.5 h-3.5 shrink-0 mt-0.5 text-red-500" />
+                          <span>{watchedRun.errorSummary.advice}</span>
+                        </div>
+                      )}
+                      {/* 相关错误：其它阶段也挂了（往往是连锁反应） */}
+                      {watchedRun.errorSummary.related && watchedRun.errorSummary.related.length > 0 && (
+                        <div className="pt-1.5 mt-1 border-t border-red-200 space-y-1">
+                          <div className="text-[10px] font-mono uppercase text-red-500">
+                            相关错误
+                          </div>
+                          {watchedRun.errorSummary.related.map((rel, i) => (
+                            <div key={i} className="text-[10px] leading-relaxed text-red-800">
+                              <span className="font-medium">{rel.title}</span>
+                              {rel.phase && <span className="text-red-500"> · {rel.phase}</span>}
+                              <div className="font-mono break-all text-red-700/80 mt-0.5">
+                                {rel.message}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 测试计划 —— 用户要能提前看到「接下来要做什么」 */}
+                  {watchedRun.blindTest?.plannedSteps?.length ? (
+                    <div className="rounded-md border border-zinc-200 overflow-hidden">
+                      <div className="px-3 py-2 bg-zinc-50 border-b border-zinc-200 flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-900">
+                          <ListChecks className="w-3.5 h-3.5 text-zinc-500" />
+                          测试计划
+                        </span>
+                        <span className="text-[10px] font-mono text-zinc-500">
+                          {watchedRun.blindTest.plannedSteps.length} 步 ·{' '}
+                          {watchedRun.blindTest.planSource === 'reused'
+                            ? '复用已有计划'
+                            : watchedRun.blindTest.planSource === 'fallback'
+                              ? '模型规划(降级)'
+                              : '模型规划'}
+                        </span>
+                      </div>
+                      <div className="divide-y divide-zinc-100">
+                        {watchedRun.blindTest.plannedSteps.map((ps, i) => {
+                          const cur = watchedRun.currentStep;
+                          const isCur = cur?.index === i + 1;
+                          const passed = cur && cur.index > i + 1;
+                          const failed = isCur && cur.status === 'failed';
+                          return (
+                            <div
+                              key={i}
+                              className={`px-3 py-2 flex items-start gap-2 ${
+                                isCur ? 'bg-zinc-950 text-white' : 'bg-white'
+                              }`}
+                            >
+                              <span
+                                className={`w-4 h-4 rounded shrink-0 mt-0.5 flex items-center justify-center text-[9px] font-mono ${
+                                  isCur
+                                    ? failed
+                                      ? 'bg-red-500 text-white'
+                                      : 'bg-white text-zinc-950'
+                                    : passed
+                                      ? 'bg-emerald-500 text-white'
+                                      : 'bg-zinc-100 text-zinc-500'
+                                }`}
+                              >
+                                {failed ? '✗' : passed ? '✓' : i + 1}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <div className="text-xs font-medium leading-snug truncate">
+                                  {ps.title}
+                                </div>
+                                <div
+                                  className={`text-[10px] leading-relaxed mt-0.5 ${
+                                    isCur ? 'text-zinc-300' : 'text-zinc-500'
+                                  }`}
+                                >
+                                  {ps.instruction}
+                                </div>
+                                {ps.checks && (
+                                  <div
+                                    className={`text-[10px] leading-relaxed mt-1 ${
+                                      isCur ? 'text-zinc-400' : 'text-zinc-400'
+                                    }`}
+                                  >
+                                    校验：{ps.checks}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-zinc-400 px-3 py-6 text-center border border-dashed border-zinc-200 rounded-md">
+                      {watchedRun.phases?.some((p) => p.key === 'plan' && p.status === 'running')
+                        ? '正在规划测试计划…生成后这里会列出将要执行的每一步'
+                        : '本次任务没有测试计划（仅固定步骤用例）'}
+                    </div>
+                  )}
+
+                  {/* 探索发现 */}
+                  {watchedRun.blindTest?.inventory?.length ? (
+                    <div className="rounded-md border border-zinc-200 overflow-hidden">
+                      <div className="px-3 py-2 bg-zinc-50 border-b border-zinc-200 text-xs font-semibold text-zinc-900">
+                        探索发现（{watchedRun.blindTest.inventory.length} 项）
+                      </div>
+                      <div className="divide-y divide-zinc-100">
+                        {watchedRun.blindTest.inventory.map((it, i) => (
+                          <div key={i} className="px-3 py-1.5 text-[11px]">
+                            <span className="font-medium text-zinc-800">{it.name}</span>
+                            {it.detail && (
+                              <span className="text-zinc-500 ml-1.5">{it.detail}</span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                </>
               )}
             </div>
           )}
@@ -1416,12 +1722,27 @@ export const TestStudioPage: React.FC<TestStudioPageProps> = ({
                 ))}
               </div>
 
-              <div className="flex-1 bg-zinc-950 text-zinc-200 rounded-md p-3 font-mono text-[11px] overflow-y-auto max-h-[300px] leading-relaxed">
-                {watchedRun.logs.map((line, i) => (
-                  <div key={i} className="break-all">
-                    {line}
-                  </div>
-                ))}
+              <div className="flex-1 flex flex-col min-h-0">
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <span className="text-[10px] font-mono uppercase text-zinc-400">
+                    原始日志
+                  </span>
+                  <button
+                    onClick={() => setShowAllLogs((v) => !v)}
+                    className="text-[10px] underline text-zinc-500 hover:text-zinc-950"
+                  >
+                    {showAllLogs ? '只看关键行' : `看全部 ${watchedRun.logCount || watchedRun.logs.length} 行`}
+                  </button>
+                </div>
+                <div className="flex-1 bg-zinc-950 text-zinc-200 rounded-md p-3 font-mono text-[11px] overflow-y-auto max-h-[300px] leading-relaxed">
+                  {(showAllLogs ? watchedRun.logs : watchedRun.keyLogs?.length ? watchedRun.keyLogs : watchedRun.logs).map(
+                    (line, i) => (
+                      <div key={i} className="break-all">
+                        {line}
+                      </div>
+                    )
+                  )}
+                </div>
               </div>
             </div>
           ))}

@@ -17,6 +17,7 @@ import {
   Minimize2,
   Sparkles,
   AlertTriangle,
+  Lightbulb,
   PanelLeftClose,
   PanelLeftOpen,
 } from 'lucide-react';
@@ -566,6 +567,101 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                         </div>
                       </div>
                     )}
+
+                  {/* 真正的失败原因 —— 从上百行原始日志里提取出来的，
+                      否则用户只看到「退出码 1，请查看日志」这种无用提示 */}
+                  {active.errorSummary && (
+                    <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3">
+                      <div className="flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+                        <span className="text-xs font-semibold text-red-900">
+                          {active.errorSummary.title}
+                        </span>
+                        {active.errorSummary.at && (
+                          <span className="text-[10px] font-mono text-red-400 ml-auto">
+                            {active.errorSummary.at}
+                          </span>
+                        )}
+                      </div>
+                      <pre className="mt-2 text-[10px] font-mono text-red-800 whitespace-pre-wrap break-all bg-red-100/60 rounded p-2 leading-relaxed max-h-[180px] overflow-y-auto">
+                        {active.errorSummary.message}
+                      </pre>
+                      {active.errorSummary.advice && (
+                        <div className="mt-2 text-[11px] text-red-900 leading-relaxed flex gap-1.5">
+                          <Lightbulb className="w-3.5 h-3.5 shrink-0 mt-0.5 text-red-500" />
+                          <span>{active.errorSummary.advice}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 盲测三段式的阶段与计划 —— 让人知道「计划是什么、跑到哪、结果如何」 */}
+                  {active.phases && active.phases.length > 0 && (
+                    <div className="rounded-lg border border-zinc-200 overflow-hidden">
+                      <div className="px-4 py-2 bg-zinc-50 border-b border-zinc-200 text-xs font-semibold text-zinc-900">
+                        执行阶段
+                      </div>
+                      <div className="divide-y divide-zinc-100">
+                        {active.phases.map((ph) => (
+                          <div key={ph.key} className="px-4 py-2 flex items-center gap-2 text-[11px]">
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                ph.status === 'passed'
+                                  ? 'bg-emerald-500'
+                                  : ph.status === 'failed'
+                                    ? 'bg-red-500'
+                                    : ph.status === 'running'
+                                      ? 'bg-zinc-900'
+                                      : 'bg-zinc-300'
+                              }`}
+                            />
+                            <span
+                              className={`font-medium shrink-0 ${
+                                ph.status === 'failed' ? 'text-red-700' : 'text-zinc-800'
+                              }`}
+                            >
+                              {ph.label}
+                            </span>
+                            {ph.detail && (
+                              <span className="text-zinc-500 truncate min-w-0">{ph.detail}</span>
+                            )}
+                            <span className="ml-auto text-zinc-400 font-mono shrink-0">
+                              {ph.elapsedMs ? `${(ph.elapsedMs / 1000).toFixed(1)}s` : ''}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {active.blindTest?.plannedSteps?.length ? (
+                    <div className="rounded-lg border border-zinc-200 overflow-hidden">
+                      <div className="px-4 py-2 bg-zinc-50 border-b border-zinc-200 flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-zinc-900">测试计划</span>
+                        <span className="text-[10px] font-mono text-zinc-500">
+                          {active.blindTest.plannedSteps.length} 步 ·{' '}
+                          {active.blindTest.planSource === 'reused' ? '复用已有计划' : '模型规划'}
+                        </span>
+                      </div>
+                      <div className="divide-y divide-zinc-100">
+                        {active.blindTest.plannedSteps.map((ps, i) => (
+                          <div key={i} className="px-4 py-2">
+                            <div className="text-[11px] font-medium text-zinc-900">
+                              {i + 1}. {ps.title}
+                            </div>
+                            <div className="text-[10px] text-zinc-500 mt-0.5 leading-relaxed">
+                              {ps.instruction}
+                            </div>
+                            {ps.checks && (
+                              <div className="text-[10px] text-zinc-400 mt-0.5 leading-relaxed">
+                                校验：{ps.checks}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
 
                   {/* 盲测三段式：探索发现 / 规划步骤 */}
                   {active.blindTest && (
