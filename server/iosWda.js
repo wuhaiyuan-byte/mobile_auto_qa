@@ -1,5 +1,6 @@
 const http = require('http');
 const { resolveIosModel, buildIosDisplayName } = require('./iosModel');
+const { scalePngToJpeg } = require('./pngScaler');
 
 const wdaSessionCache = new Map(); // "host:port" -> { sessionId, width, height, scale, updatedAt }
 // MJPEG 参数下发记录（用于节流）
@@ -444,7 +445,7 @@ async function performIosAction(host, wdaPort = 8100, action = {}) {
  * Proxy WDA's built-in MJPEG server (default port 9100) directly to the browser.
  * Returns a cleanup() function.
  */
-function startIosMjpegProxy(host, mjpegPort, wdaPort, res, onJpegFrame) {
+function startIosMjpegProxy(host, mjpegPort, wdaPort, res, onJpegFrame, targetWidth = 480) {
   let closed = false;
   let upReq = null;
   let pollTimer = null;
@@ -465,22 +466,43 @@ function startIosMjpegProxy(host, mjpegPort, wdaPort, res, onJpegFrame) {
     } catch {}
   };
 
-  // Fallback: poll WDA /screenshot if port 9100 is not reachable
+  // Fallback: poll WDA /screenshot if port 9100 is not reachable.
+  //
+  // /screenshot 返回的是**全分辨率 PNG**（iPhone XS Max ≈ 3.2MB，单帧 0.8 秒），
+  // 直接丢给浏览器会非常卡。这里用一个常驻 ffmpeg 把它缩成 JPEG
+  // （常驻而不是每帧起进程 —— 每帧起一次反而更慢）。
   const startScreenshotPoll = () => {
     if (closed) return;
     const tick = async () => {
       if (closed || res.writableEnded) return;
       const snap = await captureIosScreenshot(host, wdaPort);
       if (!closed && !res.writableEnded && snap.ok && snap.buffer && !res.writableNeedDrain) {
-        try {
-          res.write(
-            `--frame\r\nContent-Type: image/png\r\nContent-Length: ${snap.buffer.length}\r\n\r\n`
-          );
-          res.write(snap.buffer);
-          res.write('\r\n');
-        } catch {
-          cleanup();
-          return;
+        // 全分辨率 PNG（3MB+）→ 缩放后的 JPEG（~73KB），
+        // 浏览器解起来轻得多
+        const jpeg = await scalePngToJpeg(snap.buffer, targetWidth);
+        if (jpeg && !closed && !res.writableEnded) {
+          try {
+            res.write(
+              `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.length}\r\n\r\n`
+            );
+            res.write(jpeg);
+            res.write('\r\n');
+          } catch {
+            cleanup();
+            return;
+          }
+        } else if (snap.buffer && !closed && !res.writableEnded) {
+          // 转码失败就退回原始 PNG，至少还能看
+          try {
+            res.write(
+              `--frame\r\nContent-Type: image/png\r\nContent-Length: ${snap.buffer.length}\r\n\r\n`
+            );
+            res.write(snap.buffer);
+            res.write('\r\n');
+          } catch {
+            cleanup();
+            return;
+          }
         }
       }
       if (!closed) pollTimer = setTimeout(tick, 350);

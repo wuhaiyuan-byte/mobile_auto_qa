@@ -1908,9 +1908,16 @@ app.get('/api/devices/:serial/stream', async (req, res) => {
       } catch {}
     }
 
-    const stopIos = iosWda.startIosMjpegProxy(host, mjpegPort, wdaPort, res, (frame) => {
-      lastJpegCache.set(serial, { buffer: frame, ts: Date.now() });
-    });
+    const stopIos = iosWda.startIosMjpegProxy(
+      host,
+      mjpegPort,
+      wdaPort,
+      res,
+      (frame) => {
+        lastJpegCache.set(serial, { buffer: frame, ts: Date.now() });
+      },
+      reqWidth
+    );
     const cleanupIos = () => {
       stopIos();
       if (activeStreams.get(serial)?.cleanup === cleanupIos) {
