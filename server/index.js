@@ -135,7 +135,95 @@ function buildEnvObject(modelConfig) {
  * 单独抽出来是为了让「盲测三段式」复用同一套设备与 agent 配置。
  */
 /**
- * 确保某台 iOS 设备的 WDA 代理已就绪。
+ * 给 Midscene 用的 Android 端点 —— **必须是 IP:port 形式**。
+ *
+ * 为什么不能直接用列表里的 serial：
+ *   平台为了抗「无线调试端口重置」，把 Android 设备的 serial 换成了
+ *   mDNS 名（`adb-XXX._adb-tls-connect._tcp`，端口变了也认得出同一台设备）。
+ *   但 Midscene 的 Android agent 用的是 `@midscene/android` 的 ADB 库，
+ *   它只会 `adb -s <id>`，**处理不了 mDNS 名**
+ *   （实测报 `Unable to connect to device adb-XXX._adb-tls-connect._tcp`）。
+ *
+ * 所以这里把 serial 解析成**当前真实**的 IP:port。
+ * 结果缓存起来（同步取用），生成 YAML 前会先刷新一次。
+ */
+const androidEndpointCache = new Map(); // serial -> 'ip:port'
+
+/** 解析 Android serial 对应的当前 IP:port（异步，会查 mDNS 拿最新端口） */
+async function resolveAndroidEndpoint(serial) {
+  const s = String(serial || '').trim();
+  if (!s) return s;
+  const isIpPort = /^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(s);
+
+  // 从 mDNS 实例名解析
+  const instMatch = s.match(/^(adb-[A-Za-z0-9_.-]+?)(?:\._adb-tls-connect\._tcp)?$/);
+  const instance = instMatch ? instMatch[1] : '';
+
+  try {
+    const mdns = await adb.listMdnsServices();
+    const services = mdns?.services || [];
+    const svc = instance
+      ? services.find((x) => x.instance === instance && x.isConnectable)
+      : services.find((x) => x.isConnectable && isIpPort && x.ip === s.split(':')[0]);
+    if (svc?.ip && svc?.port) {
+      const endpoint = `${svc.ip}:${svc.port}`;
+      androidEndpointCache.set(s, endpoint);
+      return endpoint;
+    }
+  } catch {}
+
+  // mDNS 没查到 → 回退 store 里记录的 ip:port
+  try {
+    const store = readStore();
+    const saved = (store.savedDevices || []).find(
+      (d) =>
+        d.serial === s ||
+        (instance && d.mdnsInstance === instance) ||
+        (isIpPort && d.ip === s.split(':')[0])
+    );
+    if (saved?.ip && saved?.port) {
+      const endpoint = `${saved.ip}:${saved.port}`;
+      androidEndpointCache.set(s, endpoint);
+      // 端口可能已过期（无线调试重开会换端口）—— 先试连一下，
+      // 连不上就让平台的重连逻辑去用 mDNS 找新端口
+      try {
+        const live = await adb.listLiveDevices();
+        const online = (live?.devices || []).some(
+          (d) => d.serial === endpoint || (saved.ip && String(d.serial).startsWith(`${saved.ip}:`))
+        );
+        if (!online) {
+          const rc = await adb.reconnectDevice({
+            ip: saved.ip,
+            port: saved.port,
+            mdnsInstance: saved.mdnsInstance || instance || '',
+          });
+          if (rc?.ok && rc.ip && rc.port) {
+            const fresh = `${rc.ip}:${rc.port}`;
+            androidEndpointCache.set(s, fresh);
+            return fresh;
+          }
+        }
+      } catch {}
+      return endpoint;
+    }
+  } catch {}
+
+  // 兜底：原样返回（本来就是 IP:port 就没问题）
+  if (isIpPort) {
+    androidEndpointCache.set(s, s);
+    return s;
+  }
+  return s;
+}
+
+/** 同步取缓存里的 Android 端点（拿不到就返回原 serial） */
+function androidEndpointFor(serial) {
+  const s = String(serial || '').trim();
+  return androidEndpointCache.get(s) || s;
+}
+
+/**
+ * 确保某台设备的 WDA 代理已就绪。
  *
  * 为什么要 await：
  *   代理是按「隧道地址」建的，而 iOS 隧道重建后地址会变。
@@ -155,6 +243,21 @@ async function ensureWdaProxyFor(serial) {
   } catch {
     return null;
   }
+}
+
+/**
+ * 跑测前的准备：
+ *   ① iOS → 确保 WDA 代理就绪（超时 30s → 10s）
+ *   ② Android → 解析当前真实的 IP:port（Midscene 认不了 mDNS 名）
+ */
+async function prepareDeviceForRun(serial) {
+  if (iosWda.isIosSerial(serial)) {
+    await ensureWdaProxyFor(serial);
+    return;
+  }
+  try {
+    await resolveAndroidEndpoint(serial);
+  } catch {}
 }
 
 function buildMidsceneBlocks(suite, deviceSerial, modelConfig, options = {}) {
@@ -212,9 +315,11 @@ function buildMidsceneBlocks(suite, deviceSerial, modelConfig, options = {}) {
             },
       };
     } else {
+      // Midscene 的 Android agent 认不了 mDNS 名，必须给 IP:port
+      const endpoint = androidEndpointFor(deviceSerial);
       deviceBlock = {
         android: {
-          deviceId: deviceSerial || 'YOUR_DEVICE_ID',
+          deviceId: endpoint || 'YOUR_DEVICE_ID',
         },
       };
     }
@@ -3755,8 +3860,8 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
   const theme = String(blindStep.content || '').trim() || '目标应用';
   const depth = blindStep.depth || blindTest.DEFAULT_DEPTH;
   const d = blindTest.getDepth(depth);
-  // 先等 WDA 代理就绪（隧道地址变了的话要按新地址重建代理）
-  await ensureWdaProxyFor(run.deviceSerial);
+  // 跑测前准备：iOS 起 WDA 代理 / Android 解析当前 IP:port
+  await prepareDeviceForRun(run.deviceSerial);
   const blocks = buildMidsceneBlocks(suite, run.deviceSerial, modelConfig);
 
   // ── 阶段追踪 ────────────────────────────────────────────
@@ -4054,8 +4159,8 @@ async function executeLiveMidsceneRun(run, suite, modelConfig) {
     phaseResult = outcome.execution;
     blind = outcome.blind;
   } else {
-    // 先等 WDA 代理就绪（隧道地址变了的话要按新地址重建代理）
-    await ensureWdaProxyFor(run.deviceSerial);
+    // 跑测前准备：iOS 起 WDA 代理 / Android 解析当前 IP:port
+    await prepareDeviceForRun(run.deviceSerial);
     const yamlText = buildMidsceneYaml(suite, run.deviceSerial, modelConfig);
     phaseResult = await runMidscenePhase({
       run,
