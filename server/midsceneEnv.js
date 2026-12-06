@@ -41,6 +41,25 @@ function buildEnvObject(modelConfig, options = {}) {
     env.MIDSCENE_INSIGHT_MODEL_FAMILY = i.family || 'openai';
   }
 
+  // 规划角色可以**单独**指定模型。
+  //
+  // 为什么需要：Midscene 的 PLANNING 在 deepThink 模式下**也要看截图**，
+  // 而不同 key 的模型分组互不重叠 —— 实测：
+  //   规划 key（…nhm9e1iw）只有 MiniMax-M3.1-Flash（带图 ~4080ms）
+  //   定位 key（…AztCD5TO）有 qwen3-vl-plus（带图 ~1637ms，快 2.5 倍）
+  // 规划没单独指定时会落到 defaultModel（MiniMax）→ 白慢 2.5 倍。
+  //
+  // 不配置时保持原样（沿用 defaultModel）。
+  const p = modelConfig?.planning;
+  if (p && (p.modelName || p.baseUrl)) {
+    if (p.baseUrl || d.baseUrl) {
+      env.MIDSCENE_PLANNING_MODEL_BASE_URL = buildProxyBaseUrl(p.baseUrl || d.baseUrl, port);
+    }
+    env.MIDSCENE_PLANNING_MODEL_API_KEY = p.apiKey || d.apiKey || '';
+    env.MIDSCENE_PLANNING_MODEL_NAME = p.modelName || d.modelName || '';
+    env.MIDSCENE_PLANNING_MODEL_FAMILY = p.family || d.family || 'qwen3-vl';
+  }
+
   if (modelConfig?.locate?.enabled) {
     const l = modelConfig.locate;
     env.MIDSCENE_LOCATE_MODEL_BASE_URL = buildProxyBaseUrl(l.baseUrl || '', port);
