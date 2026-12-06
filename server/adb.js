@@ -186,7 +186,10 @@ async function connectWifiByMdnsName(mdnsName) {
   const output = `${res.stdout} ${res.stderr}`.trim();
   // "already connected to ..." / "connected to ..." 都算成功
   const ok = res.ok && !/failed to connect|unable to connect|error:/i.test(output);
-  return { ok, message: output || `已连接 ${name}` };
+  // ⚠ 但「already connected」**可能只是 adb server 里的僵尸记录** ——
+  //   手机端已经关掉无线调试了。这时真正连不通。
+  //   所以调用方必须再探一次活（见 probeAdbDevice）。
+  return { ok, message: output || `已连接 ${name}`, stale: /already connected/i.test(output) };
 }
 
 async function enableTcpip(serial, port = 5555) {
@@ -659,6 +662,28 @@ async function restoreDeviceAfterRun(serial, previousTimeout) {
 }
 
 /**
+ * 探活：某个 serial 现在真的能用吗？
+ *
+ * 为什么需要：
+ *   `adb connect` 回「already connected」**不代表设备还在线** ——
+ *   手机端关掉「无线调试」后，adb server 里仍留着连接记录，
+ *   于是平台会以为重连成功（实测每 45 秒谎报一次），
+ *   而 `adb devices` 里其实空无一物。
+ *   所以凡是「以为连上了」的地方都要再探一次活。
+ *
+ * @param {string} serial
+ * @returns {Promise<boolean>}
+ */
+async function probeAdbDevice(serial) {
+  try {
+    const res = await runAdb(['-s', String(serial), 'shell', 'echo ok'], { timeout: 8000 });
+    return Boolean(res.ok && /ok/.test(res.stdout || ''));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 设备掉线后自动重连。
  *
  * 为什么要这么多层：
@@ -690,14 +715,26 @@ async function reconnectDevice(record) {
       : `${instance}._adb-tls-connect._tcp`;
     const res = await connectWifiByMdnsName(mdnsSerial);
     if (res.ok) {
-      // adb 的 transport 可能在设备换端口后变成「僵尸」：
-      // connect 回「already connected」但实际不通 → 探活，不通就强制重连
-      const alive = await runAdb(['-s', mdnsSerial, 'shell', 'echo ok'], { timeout: 6000 })
-        .then((r) => r.ok && /ok/.test(r.stdout || ''))
-        .catch(() => false);
+      // ⚠ adb 的 transport 可能是「僵尸」：
+      //   手机端已经关掉无线调试了，但 adb server 里还留着连接记录，
+      //   `adb connect` 会回「already connected」—— 看着像成功，其实根本不通。
+      //   （实测手机关掉无线调试后，平台每 45 秒就「自动重连成功」一次，
+      //     而 adb devices 里其实空无一物。）
+      //   所以必须**探活**，不通就强制断开重连，再不通才算失败。
+      let alive = await probeAdbDevice(mdnsSerial);
       if (!alive) {
         await runAdb(['disconnect', mdnsSerial], { timeout: 6000 }).catch(() => {});
         await connectWifiByMdnsName(mdnsSerial).catch(() => {});
+        alive = await probeAdbDevice(mdnsSerial);
+      }
+      if (!alive) {
+        return {
+          ok: false,
+          endpoint: mdnsSerial,
+          message:
+            `连不上 ${mdnsSerial} —— 手机端的「无线调试」可能已关闭` +
+            `（无线调试关闭时手机不广播 mDNS，adb 里也不会有它）`,
+        };
       }
       // 拿当前真实端口（mDNS 列表里会有）
       let ip = record.ip || '';
