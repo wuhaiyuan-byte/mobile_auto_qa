@@ -23,6 +23,7 @@ const iosModel = require('./iosModel');
 const iosAutoReconnect = require('./iosAutoReconnect');
 const { deviceIdentityKey } = require('./deviceIdentity');
 const iosWdaProxy = require('./iosWdaProxy');
+const blindTestPlans = require('./blindTestPlans');
 const { extractRunError, pickKeyLogLines, parsePhasesFromLogs } = require('./runDiagnostics');
 const { scalePngToJpeg } = require('./pngScaler');
 const { exportReportHtml, exportReportMarkdown } = require('./reportExporter');
@@ -810,7 +811,24 @@ app.get('/api/devices', async (_req, res) => {
       storeDirty = true;
     }
   }
-  if (storeDirty) writeStore(store);
+  if (storeDirty) {
+    // ⚠ 写回前**重新读一次盘**，只把本次真正改的字段盖上去。
+    //
+    // 为什么：这个接口在 readStore() 之后 await 了一堆 adb 查询
+    // （listLiveDevices / listMdnsServices，几十毫秒到几秒），
+    // 回来时手里的 store 是**旧快照** —— 这期间别的代码写进去的内容
+    // 会被整份覆盖掉。
+    // （实测：盲测计划明明写了「已保存」，store 里却是空的，
+    //   就是被这个旧快照冲掉的。）
+    try {
+      const fresh = readStore();
+      fresh.savedDevices = store.savedDevices;
+      if (store.dismissedDevices) fresh.dismissedDevices = store.dismissedDevices;
+      writeStore(fresh);
+    } catch {
+      writeStore(store);
+    }
+  }
 
   // 预热 scrcpy 转码器：设备在线就先把会话拉起来（建会话约 1.5s），
   // 这样用户点开设备页时 /screenshot?fast=1 已经是热的（毫秒级），
@@ -3893,11 +3911,41 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
   // 计划复用（回归模式）：同主题 + 同档位已有计划时直接复用，跳过探索。
   // 这样第二次跑同一主题就是一条**固定路径的标准回归用例**：路径一致、耗时可比、
   // 加载耗时的冷热差异也能稳定复现。
+  // 解析每一步的成败（--continue-on-error 下可能有步过、有步败）
+  //
+  // ⚠ 正则要兼容 Midscene 的输出格式：`✔︎ 1. 标题`
+  //   那个 ✔ 是 U+2714 后面跟了个**变体选择符 U+FE0E**（`✔︎`），
+  //   不处理它就一个都匹配不上。
+  const parseStepResults = (logs, from, planSteps) => {
+    const out = [];
+    for (const line of (logs || []).slice(from)) {
+      const m = String(line).match(/([✔✓✘✗❌])\uFE0E?\s*(\d+)\.\s*(.+?)\s*$/u);
+      if (!m) continue;
+      const idx = Number(m[2]);
+      if (!Number.isFinite(idx) || idx < 1 || idx > planSteps.length) continue;
+      const passed = /[✔✓]/u.test(m[1]);
+      const existing = out.find((x) => x.index === idx);
+      if (existing) {
+        // 同一步出现两次（重试）→ 取最后一次的结果
+        existing.passed = passed;
+        existing.status = passed ? 'passed' : 'failed';
+      } else {
+        out.push({
+          index: idx,
+          title: planSteps[idx - 1]?.title || m[3],
+          passed,
+          status: passed ? 'passed' : 'failed',
+        });
+      }
+    }
+    return out;
+  };
+
   const planKey = `${theme}::${d.key}`;
   let storedPlan = null;
   try {
-    const store = readStore();
-    storedPlan = store.blindTestPlans?.[planKey] || null;
+    // 计划存在**独立文件**里 —— 放 store.json 会被 /api/devices 的旧快照写回冲掉
+    storedPlan = blindTestPlans.getPlan(planKey);
   } catch {}
   if (storedPlan && blindStep.forceExplore !== true && storedPlan.steps?.length) {
     run.logs.push(
@@ -3924,6 +3972,7 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
       agentBlock: blocks.agentBlock,
       theme,
     });
+    const reuseLogStart = (run.logs || []).length;
     const reuseExecution = await runMidscenePhase({
       run,
       yamlText: reuseYaml,
@@ -3931,13 +3980,25 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
       tmpSuffix: 'exec',
       modelConfig,
     });
+    const reuseStepResults = parseStepResults(run.logs, reuseLogStart, storedPlan.steps);
+    const reusePassed = reuseStepResults.filter((s) => s.passed).length;
+    const reuseFailed = reuseStepResults.filter((s) => !s.passed).length;
+    if (reuseStepResults.length) {
+      run.logs.push(
+        `[${nowTime()}] 执行结果：${reusePassed}/${reuseStepResults.length} 步通过` +
+          (reuseFailed ? `，${reuseFailed} 步失败（已继续跑完剩余步骤）` : '')
+      );
+    }
     phase('exec', '③ 按计划执行', {
-      status: reuseExecution.ok ? 'passed' : 'failed',
+      status: reuseExecution.ok ? 'passed' : reuseFailed && reusePassed ? 'partial' : 'failed',
       elapsedMs: reuseExecution.elapsed,
-      detail: `${storedPlan.steps.length} 步 · 退出码 ${reuseExecution.code}`,
+      detail:
+        `${storedPlan.steps.length} 步 · 退出码 ${reuseExecution.code}` +
+        (reuseStepResults.length ? ` · ${reusePassed}/${reuseStepResults.length} 通过` : ''),
     });
     return {
       execution: reuseExecution,
+      stepResults: reuseStepResults,
       blind: {
         theme,
         depth,
@@ -3947,6 +4008,7 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
         planSource: 'reused',
         explorationReportUrl: storedPlan.explorationReportUrl || null,
         explorationElapsedMs: 0,
+        stepResults: reuseStepResults,
       },
     };
   }
@@ -4037,20 +4099,23 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
   });
 
   // 存下计划，供下次同主题回归复用
+  // （存独立文件 —— 放 store.json 会被 /api/devices 的旧快照写回冲掉）
   try {
-    const store = readStore();
-    store.blindTestPlans = store.blindTestPlans || {};
-    store.blindTestPlans[planKey] = {
+    const saved = blindTestPlans.savePlan(planKey, {
       theme,
       depth,
       inventory: plan.inventory,
       steps: plan.steps,
       explorationReportUrl: `/api/midscene-reports/${encodeURIComponent(explore.reportFile)}`,
-      updatedAt: new Date().toISOString(),
-    };
-    writeStore(store);
-    run.logs.push(`[${nowTime()}] 测试计划已保存（${planKey}），下次同主题可直接回归复用`);
-  } catch {}
+    });
+    if (saved) {
+      run.logs.push(`[${nowTime()}] 测试计划已保存（${planKey}），下次同主题可直接回归复用`);
+    } else {
+      run.logs.push(`[${nowTime()}] ⚠ 测试计划保存失败（${planKey}），下次仍需重新探索`);
+    }
+  } catch (err) {
+    run.logs.push(`[${nowTime()}] ⚠ 测试计划保存异常：${err.message}`);
+  }
 
   // ③ 执行
   const execYaml = blindTest.buildExecutionYaml({
@@ -4082,32 +4147,8 @@ async function executeBlindTestPhases({ run, suite, modelConfig, blindStep }) {
   });
 
   // 解析每一步的成败（--continue-on-error 下可能有步过、有步败）
-  //
-  // ⚠ 正则要兼容 Midscene 的输出格式：`✔︎ 1. 标题`
-  //   那个 ✔ 是 U+2714 后面跟了个**变体选择符 U+FE0E**（`✔︎`），
-  //   不处理它就一个都匹配不上。
   const execLogs = (run.logs || []).slice(execLogStart);
-  const stepResults = [];
-  for (const line of execLogs) {
-    const m = String(line).match(/([✔✓✘✗❌])\uFE0E?\s*(\d+)\.\s*(.+?)\s*$/u);
-    if (!m) continue;
-    const idx = Number(m[2]);
-    if (!Number.isFinite(idx) || idx < 1 || idx > plan.steps.length) continue;
-    const passed = /[✔✓]/u.test(m[1]);
-    const existing = stepResults.find((x) => x.index === idx);
-    if (existing) {
-      // 同一步出现两次（重试）→ 取最后一次的结果
-      existing.passed = passed;
-      existing.status = passed ? 'passed' : 'failed';
-    } else {
-      stepResults.push({
-        index: idx,
-        title: plan.steps[idx - 1]?.title || m[3],
-        passed,
-        status: passed ? 'passed' : 'failed',
-      });
-    }
-  }
+  const stepResults = parseStepResults(execLogs, 0, plan.steps);
   const passedCount = stepResults.filter((s) => s.passed).length;
   const failedCount = stepResults.filter((s) => !s.passed).length;
   if (stepResults.length) {
