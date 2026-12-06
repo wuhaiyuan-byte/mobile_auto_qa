@@ -3138,9 +3138,93 @@ function parseMidsceneReport(reportFilename) {
     Object.entries(modelUsage).map(([slot, set]) => [slot, [...set]])
   );
 
-  const parsed = { filename: safeName, frames: [...frames.values()], actions, modelUsage: modelUsageSummary };
+  // ── 耗时分解 ─────────────────────────────────────────────
+  // 用户最常问的就是「这次测试时间花在哪了」。
+  // 这里把每个 task 的耗时拆成「模型时间」与「设备/等待时间」，
+  // 并按动作类型归类 —— 这样一眼就能看出瓶颈是模型慢还是设备慢。
+  const timingStats = buildTimingStats(tasks);
+
+  const parsed = {
+    filename: safeName,
+    frames: [...frames.values()],
+    actions,
+    modelUsage: modelUsageSummary,
+    timingStats,
+  };
   midsceneFlowCache.set(safeName, { mtimeMs: stat.mtimeMs, parsed });
   return parsed;
+}
+
+/**
+ * 把 Midscene 的 task 列表聚合成「耗时分解」。
+ *
+ * 每个 task 有：
+ *   - `timing.cost`      总耗时（ms）
+ *   - `usage.time_cost`  **模型**耗时（ms）
+ *   - `param`            动作参数（据此判断是 ai / click / sleep / swipe …）
+ *
+ * 差值就是「设备端 + 等待」的时间 —— iOS 上这块经常是瓶颈
+ * （WDA 截图超时会一次吃掉 30~60 秒）。
+ */
+function buildTimingStats(tasks) {
+  const buckets = new Map();
+  let total = 0;
+  let model = 0;
+  let count = 0;
+
+  const classify = (task) => {
+    const p = task?.param || {};
+    const keys = Object.keys(p);
+    if (p.userInstruction) return 'ai';
+    if (p.timeMs !== undefined && keys.length <= 2) return 'sleep';
+    if (p.value !== undefined && p.locate) return 'input';
+    if (p.locate) return 'click';
+    if (p.start !== undefined && p.direction !== undefined) return 'swipe';
+    if (p.method) return 'http';
+    return 'other';
+  };
+
+  for (const { task } of tasks) {
+    const cost = task?.timing?.cost || 0;
+    const m = task?.usage?.time_cost || 0;
+    total += cost;
+    model += m;
+    count += 1;
+    const k = classify(task);
+    const b = buckets.get(k) || { kind: k, count: 0, cost: 0, model: 0 };
+    b.count += 1;
+    b.cost += cost;
+    b.model += m;
+    buckets.set(k, b);
+  }
+
+  const byKind = [...buckets.values()].sort((a, b) => b.cost - a.cost);
+  // 最慢的 5 个动作（附错误信息，便于定位「谁卡住了」）
+  const slowest = tasks
+    .map(({ task }) => ({
+      kind: classify(task),
+      costMs: task?.timing?.cost || 0,
+      modelMs: task?.usage?.time_cost || 0,
+      status: task?.status || null,
+      error: task?.errorMessage || task?.error?.message || null,
+      // 拆出时间线的关键节点，定位是哪一段慢（截图？模型？）
+      captureAfterCallingMs:
+        task?.timing?.captureAfterCallingSnapshotEnd - task?.timing?.captureAfterCallingSnapshotStart || 0,
+      callAiMs: task?.timing?.callAiEnd - task?.timing?.callAiStart || 0,
+    }))
+    .filter((x) => x.costMs > 0)
+    .sort((a, b) => b.costMs - a.costMs)
+    .slice(0, 5);
+
+  return {
+    taskCount: count,
+    totalMs: total,
+    modelMs: model,
+    deviceMs: total - model,
+    modelPct: total ? Math.round((model / total) * 100) : 0,
+    byKind,
+    slowest,
+  };
 }
 
 /**
@@ -4242,6 +4326,7 @@ app.get('/api/midscene-reports/:filename/flow', (req, res) => {
   return res.json({
     filename: parsed.filename,
     modelUsage: parsed.modelUsage || {},
+    timingStats: parsed.timingStats || null,
     screens: screens.map((screen) => ({
       index: screen.index,
       title: `画面 ${screen.index + 1}`,

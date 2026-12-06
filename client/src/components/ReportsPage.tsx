@@ -18,6 +18,7 @@ import {
   Sparkles,
   AlertTriangle,
   Lightbulb,
+  Clock,
   PanelLeftClose,
   PanelLeftOpen,
 } from 'lucide-react';
@@ -632,6 +633,99 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                         ))}
                       </div>
                     </div>
+                  )}
+
+                  {/* 耗时分解 —— 「这次测试时间花在哪了」 */}
+                  {reportFlow?.timingStats && reportFlow.timingStats.totalMs > 0 && (
+                    (() => {
+                      const ts = reportFlow.timingStats!;
+                      return (
+                    <div className="rounded-lg border border-zinc-200 overflow-hidden">
+                      <div className="px-4 py-2 bg-zinc-50 border-b border-zinc-200 flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-900">
+                          <Clock className="w-3.5 h-3.5 text-zinc-500" />
+                          耗时分解
+                        </span>
+                        <span className="text-[10px] font-mono text-zinc-500">
+                          {ts.taskCount} 个动作 · {(ts.totalMs / 1000).toFixed(1)}s
+                        </span>
+                      </div>
+                      <div className="p-4 space-y-3">
+                        {/* 模型 vs 设备 */}
+                        <div>
+                          <div className="flex items-center justify-between text-[10px] font-mono text-zinc-500 mb-1">
+                            <span>
+                              模型调用 {ts.modelPct}%（{(ts.modelMs / 1000).toFixed(0)}s）
+                            </span>
+                            <span>
+                              设备操作与等待 {100 - ts.modelPct}%（{(ts.deviceMs / 1000).toFixed(0)}s）
+                            </span>
+                          </div>
+                          <div className="h-2 rounded-full overflow-hidden flex bg-zinc-100">
+                            <div className="bg-zinc-900 h-full" style={{ width: `${ts.modelPct}%` }} />
+                            <div
+                              className="bg-amber-400 h-full flex-1"
+                              style={{ width: `${100 - ts.modelPct}%` }}
+                            />
+                          </div>
+                        </div>
+
+                        {/* 按动作类型 */}
+                        <div className="space-y-1">
+                          {ts.byKind.map((k) => (
+                            <div key={k.kind} className="flex items-center gap-2 text-[11px]">
+                              <span className="w-14 shrink-0 font-mono text-zinc-600">{k.kind}</span>
+                              <span className="text-zinc-400 font-mono shrink-0">×{k.count}</span>
+                              <div className="flex-1 h-1.5 rounded-full bg-zinc-100 overflow-hidden min-w-0">
+                                <div
+                                  className="h-full bg-zinc-800"
+                                  style={{
+                                    width: `${Math.round((k.cost / ts.totalMs) * 100)}%`,
+                                  }}
+                                />
+                              </div>
+                              <span className="w-14 text-right font-mono text-zinc-700 shrink-0">
+                                {(k.cost / 1000).toFixed(0)}s
+                              </span>
+                              <span className="w-14 text-right font-mono text-zinc-400 shrink-0">
+                                模型 {(k.model / 1000).toFixed(0)}s
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+
+                        {/* 最慢的动作 */}
+                        {ts.slowest.length > 0 && (
+                          <div className="pt-2 border-t border-zinc-100">
+                            <div className="text-[10px] font-mono uppercase text-zinc-400 mb-1">
+                              最慢的动作
+                            </div>
+                            <div className="space-y-1">
+                              {ts.slowest.map((s, i) => (
+                                <div key={i} className="text-[11px] leading-relaxed">
+                                  <span className="font-mono text-zinc-700">
+                                    {(s.costMs / 1000).toFixed(1)}s
+                                  </span>
+                                  <span className="text-zinc-400 ml-1.5">
+                                    {s.kind}
+                                    {s.callAiMs > 0 && ` · 模型 ${(s.callAiMs / 1000).toFixed(1)}s`}
+                                    {s.captureAfterCallingMs > 0 &&
+                                      ` · 截图后处理 ${(s.captureAfterCallingMs / 1000).toFixed(1)}s`}
+                                  </span>
+                                  {s.error && (
+                                    <div className="text-[10px] text-red-600 font-mono break-all mt-0.5">
+                                      {s.error.slice(0, 120)}
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                      );
+                    })()
                   )}
 
                   {active.blindTest?.plannedSteps?.length ? (

@@ -270,10 +270,36 @@ export interface ReportFlowStep {
   businessResult?: string;
 }
 
+/** 耗时分解：把一次跑测的时间拆成「模型时间」与「设备/等待时间」 */
+export interface ReportTimingStats {
+  taskCount: number;
+  totalMs: number;
+  /** 模型调用耗时合计 */
+  modelMs: number;
+  /** 设备操作 + 等待耗时合计 */
+  deviceMs: number;
+  /** 模型时间占比（%） */
+  modelPct: number;
+  byKind: { kind: string; count: number; cost: number; model: number }[];
+  slowest: {
+    kind: string;
+    costMs: number;
+    modelMs: number;
+    status: string | null;
+    error: string | null;
+    /** AI 决策后的截图耗时（iOS 上这个经常是瓶颈） */
+    captureAfterCallingMs: number;
+    /** 模型决策耗时 */
+    callAiMs: number;
+  }[];
+}
+
 export interface ReportFlow {
   filename: string;
   /** 实际服务各任务的模型（从 Midscene 报告的 usage 读取，不是回显配置） */
   modelUsage?: { planning?: string[]; insight?: string[]; action?: string[] };
+  /** 耗时分解（时间花在哪了） */
+  timingStats?: ReportTimingStats | null;
   screens: ReportFlowScreen[];
   steps: ReportFlowStep[];
   hasSemantics: boolean;
